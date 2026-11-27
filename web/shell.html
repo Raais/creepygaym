@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cgame</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; min-height: 100%; background: #111; color: #ccc; font: 13px monospace; }
+  body { display: flex; flex-direction: column; align-items: safe center; justify-content: safe center; gap: 8px; min-height: 100vh; }
+  canvas { display: block; background: #000; outline: none; }
+</style>
+</head>
+<body>
+<canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
+<div id="status">Loading...</div>
+<script>
+  const statusElement = document.getElementById("status");
+  const canvas = document.getElementById("canvas");
+  const enterMessage = "Click the canvas to enter.";
+  const movementKeys = { KeyW: 1, KeyA: 2, KeyS: 4, KeyD: 8, ShiftLeft: 32, ShiftRight: 64 };
+  const walkInput = {
+    x: 0,
+    y: 0,
+    keys: 0,
+    active: () => document.pointerLockElement === canvas && document.hasFocus() && !document.hidden,
+  };
+  let ignoreFirstMouseMove = false;
+  function clearInput() {
+    walkInput.x = 0;
+    walkInput.y = 0;
+    walkInput.keys = 0;
+  }
+  function releaseInput() {
+    clearInput();
+    if (document.pointerLockElement === canvas) document.exitPointerLock();
+  }
+  function configureCanvasGamut(gl) {
+    const mode = new URLSearchParams(location.search).get("gamut") ?? "srgb";
+    const wideDisplay = window.matchMedia?.("(color-gamut: p3)").matches ?? false;
+    const requested = mode === "p3" || (mode === "auto" && wideDisplay) ? "display-p3" : "srgb";
+    const supported = gl != null && "drawingBufferColorSpace" in gl;
+    let effective = gl ? "srgb (browser default, unverified)" : "no context";
+    if (supported) {
+      try {
+        gl.drawingBufferColorSpace = requested;
+      } catch {
+        // Some implementations expose the property but reject an assignment.
+      }
+      if (requested === "display-p3" && gl.drawingBufferColorSpace !== requested) {
+        try {
+          gl.drawingBufferColorSpace = "srgb";
+        } catch {
+          // Keep the browser's value and report what the getter returns.
+        }
+      }
+      effective = gl.drawingBufferColorSpace;
+    }
+    console.info("WEBGL gamut", { mode, wideDisplay, supported, requested, effective });
+  }
+  var Module = {
+    canvas,
+    walkInput,
+    configureCanvasGamut,
+    print: function (text) { console.log(text); },
+    printErr: function (text) { console.error(text); },
+    onAbort: function () { statusElement.textContent = "Could not start the preview. Check WebGL 2 support and reload."; },
+    setStatus: function (text) { if (text) statusElement.textContent = text; },
+    onRuntimeInitialized: function () {
+      statusElement.textContent = enterMessage;
+      canvas.addEventListener("click", () => {
+        canvas.focus();
+        if (document.pointerLockElement === canvas) return;
+        canvas.requestPointerLock()?.catch(() => {
+          statusElement.textContent = "Mouse capture failed. Click the canvas to try again.";
+        });
+      });
+    },
+  };
+  document.addEventListener("pointerlockchange", () => {
+    clearInput();
+    ignoreFirstMouseMove = walkInput.active();
+    statusElement.textContent = ignoreFirstMouseMove ? "WASD walk · Shift sprint · Mouse look · Esc release" : enterMessage;
+  });
+  document.addEventListener("pointerlockerror", () => {
+    statusElement.textContent = "Mouse capture failed. Click the canvas to try again.";
+  });
+  canvas.addEventListener("mousemove", (event) => {
+    if (!walkInput.active()) return;
+    // The first event can contain a position change from entering pointer lock.
+    if (ignoreFirstMouseMove) {
+      ignoreFirstMouseMove = false;
+      return;
+    }
+    walkInput.x += event.movementX;
+    walkInput.y += event.movementY;
+  });
+  window.addEventListener("keydown", (event) => {
+    if (event.code === "Escape") releaseInput();
+    const key = movementKeys[event.code];
+    if (key && walkInput.active() && !event.repeat) walkInput.keys |= key;
+  }, true);
+  window.addEventListener("keyup", (event) => {
+    walkInput.keys &= ~(movementKeys[event.code] || 0);
+  }, true);
+  window.addEventListener("blur", releaseInput);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) releaseInput();
+  });
+  window.addEventListener("error", function (e) { statusElement.textContent = "Error: " + e.message; });
+</script>
+{{{ SCRIPT }}}
+</body>
+</html>
