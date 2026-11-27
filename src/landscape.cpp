@@ -735,14 +735,15 @@ in vec3 vertexPosition;
 in vec4 vertexColor;
 in vec2 vertexTexCoord;
 uniform mat4 mvp;
+uniform mat4 matModel;
 out vec3 world;
 out vec3 surface;
 out vec2 mountainUV;
 void main() {
-    world = vertexPosition;
+    world = (matModel * vec4(vertexPosition, 1.0)).xyz;
     surface = vertexColor.rgb;
     mountainUV = vertexTexCoord;
-    gl_Position = mvp * vec4(world, 1.0);
+    gl_Position = mvp * vec4(vertexPosition, 1.0);
 }
 )";
 
@@ -1112,6 +1113,7 @@ struct Landscape::SceneGeometry {
     bool ridgePlacementValid = true;
     Texture2D shadows{}, lakeHeight{};
     Vector3 plumePosition{};
+    Vector3 massifCenter{};
 
     SceneGeometry(const Terrain& terrain,const EnvironmentShape& shape,
                   const ImportedHeights& hero,const ImportedHeights& rock) {
@@ -1125,6 +1127,7 @@ struct Landscape::SceneGeometry {
         fit.depth = depth;
         fit.rise *= shape.mountainHeight/1.8f;
         fit.floor += shape.massifBase;
+        massifCenter = {fit.x+0.5f*fit.width,0,fit.z+0.5f*fit.depth};
         massif = BuildImportedMountain(hero,fit,shape.massifRotation,&plumePosition);
         plumePosition.x += 60;
 
@@ -1191,6 +1194,32 @@ struct Landscape::SceneGeometry {
             && IsTextureValid(shadows) && IsTextureValid(lakeHeight);
     }
 };
+
+struct Landscape::FlickerForest {
+    Mesh trunks{}, cards{}, foliage{};
+
+    ~FlickerForest() {
+        for (const Mesh& mesh : {trunks,cards,foliage})
+            if (mesh.vertexCount > 0) UnloadMesh(mesh);
+    }
+};
+
+void Landscape::SetForestFlicker(const Terrain& terrain, const EnvironmentShape& shape, int seed) {
+    auto variant = shape;
+    variant.forestSeed = seed;
+    // The brief flashes can reuse cluster lighting without the pairwise crown exposure bake.
+    variant.forestSunInfluence = 0;
+    auto next = std::make_unique<FlickerForest>();
+    std::vector<TreeSite> sites;
+    BuildForest(terrain,sites,next->trunks,next->cards,next->foliage,variant,sunDirection);
+    for (const Mesh& mesh : {next->trunks,next->cards,next->foliage})
+        if (mesh.vertexCount > 0 && (!mesh.vboId || !mesh.vboId[0])) return;
+    flickerForest = std::move(next);
+}
+
+void Landscape::ClearForestFlicker() {
+    flickerForest.reset();
+}
 
 Landscape::Landscape(const Terrain& terrain, const EnvironmentSettings& settings)
     : scenery(LoadMaterialDefault()), ground(LoadMaterialDefault()), lake(LoadMaterialDefault()),
@@ -1428,6 +1457,19 @@ void Landscape::DrawSky(Camera3D camera, int width, int height) const {
     EndShaderMode();
 }
 
+void Landscape::SetMassifYaw(float clockwiseDegrees) {
+    massifYaw = clockwiseDegrees;
+    if (massifYaw == 0) {
+        massifTransform = MatrixIdentity();
+        return;
+    }
+    massifTransform = MatrixRotateY(-massifYaw*DEG2RAD);
+    const Vector3 center = geometry->massifCenter;
+    const Vector3 offset = Vector3Subtract(center,Vector3Transform(center,massifTransform));
+    massifTransform.m12 = offset.x;
+    massifTransform.m14 = offset.z;
+}
+
 void Landscape::DrawScenery(Camera3D camera, bool includeGrass) const {
     SetShaderValue(scenery.shader,sceneryHaze,&look.mountainHaze,SHADER_UNIFORM_FLOAT);
     auto& diffuse = scenery.maps[MATERIAL_MAP_DIFFUSE].texture;
@@ -1454,7 +1496,13 @@ void Landscape::DrawScenery(Camera3D camera, bool includeGrass) const {
     SetShaderValue(scenery.shader,snowShadeLoc,&shade,SHADER_UNIFORM_VEC3);
     diffuse = externalMassif;
     mask = snowMask;
-    DrawMesh(geometry->massif,scenery,MatrixIdentity());
+    Matrix mountainModel = MatrixIdentity();
+    Vector3 plumeCenter = geometry->plumePosition;
+    if (massifYaw != 0) {
+        mountainModel = massifTransform;
+        plumeCenter = Vector3Transform(plumeCenter,mountainModel);
+    }
+    DrawMesh(geometry->massif,scenery,mountainModel);
     mask = previousMask;
     style = 3;
     SetShaderValue(scenery.shader,sceneryBake,&style,SHADER_UNIFORM_INT);
@@ -1472,13 +1520,16 @@ void Landscape::DrawScenery(Camera3D camera, bool includeGrass) const {
     mask = previousMask;
     diffuse = previous;
     SetShaderValue(bark.shader,barkEye,&camera.position,SHADER_UNIFORM_VEC3);
-    if (geometry->trunks.vertexCount) DrawMesh(geometry->trunks,bark,MatrixIdentity());
+    const Mesh& trunks = flickerForest ? flickerForest->trunks : geometry->trunks;
+    const Mesh& cards = flickerForest ? flickerForest->cards : geometry->treeCards;
+    const Mesh& foliage = flickerForest ? flickerForest->foliage : geometry->foliage;
+    if (trunks.vertexCount) DrawMesh(trunks,bark,MatrixIdentity());
     SetShaderValue(cutout,cutoutEye,&camera.position,SHADER_UNIFORM_VEC3);
     const int reflected = includeGrass ? 0 : 1;
     SetShaderValue(stones.shader,stoneEye,&camera.position,SHADER_UNIFORM_VEC3);
     SetShaderValue(stones.shader,stoneClip,&reflected,SHADER_UNIFORM_INT);
     if (geometry->rocks.vertexCount) DrawMesh(geometry->rocks,stones,MatrixIdentity());
-    const std::array meshes{geometry->treeCards,geometry->foliage,geometry->grass};
+    const std::array meshes{cards,foliage,geometry->grass};
     rlDrawRenderBatchActive();
     rlDisableBackfaceCulling();
     const Vector3 forestTint = Vector3Scale(look.forest,look.forestBrightness);
@@ -1496,7 +1547,7 @@ void Landscape::DrawScenery(Camera3D camera, bool includeGrass) const {
     }
     rlEnableBackfaceCulling();
     DrawBillboardRec(camera, plume, {0,0,static_cast<float>(plume.width),static_cast<float>(plume.height)},
-                     geometry->plumePosition,{125.0f*look.plumeLength,17.0f},Fade(WHITE,look.plume));
+                     plumeCenter,{125.0f*look.plumeLength,17.0f},Fade(WHITE,look.plume));
     rlDrawRenderBatchActive();
 }
 

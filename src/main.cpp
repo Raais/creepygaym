@@ -61,11 +61,13 @@ struct Options {
     bool overrideExposure = false;
     int frameLimit = 0;                  // 0 = run until the window is closed
     bool checkMovement = false;
+    bool reducedMotion = false;
     bool uncapped = false;
 #if defined(CGAME_DEV_UI)
     const char* preset = nullptr;
     bool checkInspector = false;
     bool reference = false;
+    bool animateMassif = false;
     int inspectorView = -1;
 #endif
     View view = View::Spawn;
@@ -77,6 +79,7 @@ struct App {
     std::optional<CameraPipeline> cameraPipeline;
     bool displayP3 = false;
     EnvironmentLook startupLook;
+    EnvironmentShape startupShape;
     Player player;
     std::optional<Player> flight;
     Terrain terrain;
@@ -84,6 +87,11 @@ struct App {
 #if defined(CGAME_DEV_UI)
     EnvironmentInspector inspector;
 #endif
+    double massifStartedAt = -1;
+    float massifDegrees = 8;
+    float massifSeconds = 5;
+    int forestFlickerStep = -1;
+    bool initialMotionConsumed = false;
     bool showOverlay = false;
     bool captured = false;
 #if defined(__EMSCRIPTEN__)
@@ -125,10 +133,10 @@ Options ParseOptions(int argc, char** argv) {
     const auto usage = [] {
         std::fputs("Camera: --look raw|identity|daylight|digital|film|hybrid, --scene-width 960|800|640|480, "
                    "--headroom, --point, --exposure EV\n",stderr);
-        std::fprintf(stderr, "usage: cgame [--frames N] [--screenshot PATH.png] [--view spawn|shore|overview|trees|hillside|rear|valley|bank|farbank|floor|sun] [--check-movement] [--uncapped (bounded)]\n");
+        std::fprintf(stderr, "usage: cgame [--frames N] [--screenshot PATH.png] [--view spawn|shore|overview|trees|hillside|rear|valley|bank|farbank|floor|sun] [--check-movement] [--reduced-motion] [--uncapped (bounded)]\n");
 #if defined(CGAME_DEV_UI)
         std::fputs("Developer options: --preset FILE.env, --check-inspector, "
-                   "--inspector-view camera, --inspector-view massif|forest|sky (bounded), --capture-reference (bounded)\n",stderr);
+                   "--inspector-view camera, --inspector-view massif|forest|sky (bounded), --capture-reference (bounded), --animate-massif\n",stderr);
 #endif
         std::exit(2);
     };
@@ -160,6 +168,8 @@ Options ParseOptions(int argc, char** argv) {
             options.screenshotPath = argv[++i];
         } else if (std::strcmp(argv[i], "--uncapped") == 0) {
             options.uncapped = true;
+        } else if (std::strcmp(argv[i], "--reduced-motion") == 0) {
+            options.reducedMotion = true;
         } else if (std::strcmp(argv[i], "--check-movement") == 0) {
             options.checkMovement = true;
 #if defined(CGAME_DEV_UI)
@@ -167,6 +177,8 @@ Options ParseOptions(int argc, char** argv) {
             options.preset = argv[++i];
         } else if (std::strcmp(argv[i], "--check-inspector") == 0) {
             options.checkInspector = true;
+        } else if (std::strcmp(argv[i], "--animate-massif") == 0) {
+            options.animateMassif = true;
         } else if (std::strcmp(argv[i], "--capture-reference") == 0) {
             options.reference = true;
         } else if (std::strcmp(argv[i], "--inspector-view") == 0 && i+1 < argc) {
@@ -372,6 +384,8 @@ bool RebuildEnvironment(App& app,const EnvironmentSettings& settings) {
     }
 
     app.terrain = terrain;
+    app.landscape->ClearForestFlicker();
+    app.forestFlickerStep = -1;
     ui.applied = settings;
     ui.draft = settings;
     ui.pending = false;
@@ -401,6 +415,65 @@ bool RebuildEnvironment(App& app,const EnvironmentSettings& settings) {
     return true;
 }
 
+#endif
+
+void StartMassifMotion(App& app) {
+    app.initialMotionConsumed = true;
+    if (app.options.reducedMotion) return;
+#if defined(CGAME_DEV_UI)
+    if (!app.inspector.massifMotionEnabled) return;
+    app.massifDegrees = app.inspector.massifMotionDegrees;
+    app.massifSeconds = app.inspector.massifMotionSeconds;
+#endif
+    app.massifStartedAt = GetTime();
+}
+
+void UpdateMassifMotion(App& app) {
+    bool start = app.options.frameLimit == 0 && app.captured;
+#if defined(CGAME_DEV_UI)
+    start = start || (app.options.animateMassif && app.frame == 1);
+#endif
+    if (!app.initialMotionConsumed && start) StartMassifMotion(app);
+    if (app.massifStartedAt < 0 && app.forestFlickerStep < 0) return;
+    float yaw = 0;
+    int flickerStep = -1;
+    if (app.options.reducedMotion) app.massifStartedAt = -1;
+#if defined(CGAME_DEV_UI)
+    if (!app.inspector.massifMotionEnabled) app.massifStartedAt = -1;
+#endif
+    if (app.massifStartedAt >= 0) {
+        constexpr double flickerSeconds = 3;
+        constexpr int flickersPerSecond = 8;
+        const double elapsed = GetTime()-app.massifStartedAt;
+        const double phase = elapsed/app.massifSeconds;
+        const double sinceMassifFinished = elapsed-2.0*app.massifSeconds;
+        if (phase < 2) {
+            const double leg = phase <= 1 ? phase : 2-phase;
+            yaw = app.massifDegrees*static_cast<float>(leg*leg*(3-2*leg));
+        }
+        if (sinceMassifFinished >= 0 && sinceMassifFinished < flickerSeconds)
+            flickerStep = static_cast<int>(sinceMassifFinished*flickersPerSecond);
+        if (sinceMassifFinished >= flickerSeconds) app.massifStartedAt = -1;
+    }
+    if (flickerStep != app.forestFlickerStep) {
+        app.forestFlickerStep = flickerStep;
+        if (flickerStep < 0) {
+            app.landscape->ClearForestFlicker();
+        } else {
+#if defined(CGAME_DEV_UI)
+            const auto& shape = app.inspector.applied.shape;
+#else
+            const auto& shape = app.startupShape;
+#endif
+            // Bounded deterministic sequence with distinct seeds, excluding the applied seed.
+            const int seed = (shape.forestSeed+1+(flickerStep*7919)%999999)%1000000;
+            app.landscape->SetForestFlicker(app.terrain,shape,seed);
+        }
+    }
+    app.landscape->SetMassifYaw(yaw);
+}
+
+#if defined(CGAME_DEV_UI)
 void UpdateInspector(App& app) {
     auto& ui = app.inspector;
     const InspectorAction action = ui.action;
@@ -430,6 +503,9 @@ void UpdateInspector(App& app) {
             break;
         case InspectorAction::Histogram:
             ui.histogramPending = true;
+            break;
+        case InspectorAction::ReplayMassif:
+            StartMassifMotion(app);
             break;
         case InspectorAction::None:
             break;
@@ -662,7 +738,7 @@ EM_JS(int, ReadBrowserInput, (float* delta), {
     HEAPF32[(delta >> 2) + 1] = input.y;
     input.x = 0;
     input.y = 0;
-    return input.active() ? 16 | input.keys : 0;
+    return (Module.reducedMotion() ? 128 : 0) | (input.active() ? 16 | input.keys : 0);
 });
 #else
 void UpdateNativeInput(App& app, float dt) {
@@ -778,6 +854,7 @@ void DrawFrame(App& app, float dt, double frameStart) {
     cameraSettings.clipping = app.inspector.open && IsWindowFocused() && IsKeyDown(KEY_F5) &&
                               !app.inspector.cleanFrame;
 #endif
+    UpdateMassifMotion(app);
     app.cameraPipeline->DrawWorld(*app.landscape,camera,cameraSettings,look,app.displayP3,phase);
     app.cameraPipeline->Present();
     bool reference = false;
@@ -863,6 +940,7 @@ bool RunBrowserFrame(double timestampMs, void* userData) {
     float mouse[2]{};
     const int input = ReadBrowserInput(mouse);
     app.captured = (input & 16) != 0;
+    app.options.reducedMotion = (input & 128) != 0;
     if (app.captured) {
         const float side = ((input & 8) != 0) - ((input & 2) != 0);
         const float forward = ((input & 1) != 0) - ((input & 4) != 0);
@@ -952,6 +1030,7 @@ int main(int argc, char** argv) {
 #endif
 #endif
     app.startupLook = settings.look;
+    app.startupShape = settings.shape;
     const double landscapeStart = GetTime();
     app.landscape = std::make_unique<Landscape>(app.terrain,settings);
     TraceLog(LOG_INFO,"LANDSCAPE: complete initialization %.2f ms",(GetTime()-landscapeStart)*1000);
@@ -988,15 +1067,6 @@ int main(int argc, char** argv) {
     emscripten_request_animation_frame_loop(RunBrowserFrame, &app);
 #else
     SetExitKey(KEY_NULL); // Esc releases the mouse. Close the window or use Cmd+Q to quit.
-    if (IsWindowFocused() && app.options.frameLimit == 0
-#if defined(CGAME_DEV_UI)
-        && !app.inspector.open
-#endif
-    ) {
-        DisableCursor();
-        app.captured = true;
-        app.discardNextMouseDelta = true;
-    }
     if (!app.options.uncapped) SetTargetFPS(kTargetFps);
     double previousFrame = GetTime();
     while (!app.done && !WindowShouldClose()) {

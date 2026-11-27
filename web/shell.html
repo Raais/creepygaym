@@ -13,10 +13,16 @@
 </head>
 <body>
 <canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
-<div id="status">Loading...</div>
+<div><span id="status">Loading...</span> · <label><input type="checkbox" id="reduced-motion"> Reduce motion</label></div>
 <script>
   const statusElement = document.getElementById("status");
   const canvas = document.getElementById("canvas");
+  const reducedMotion = document.getElementById("reduced-motion");
+  const systemMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+  reducedMotion.checked = systemMotion.matches || new URLSearchParams(location.search).get("motion") === "off";
+  systemMotion.addEventListener("change", (event) => {
+    if (event.matches) reducedMotion.checked = true;
+  });
   const enterMessage = "Click the canvas to enter.";
   const movementKeys = { KeyW: 1, KeyA: 2, KeyS: 4, KeyD: 8, ShiftLeft: 32, ShiftRight: 64 };
   const walkInput = {
@@ -61,6 +67,7 @@
   var Module = {
     canvas,
     walkInput,
+    reducedMotion: () => reducedMotion.checked,
     configureCanvasGamut,
     print: function (text) { console.log(text); },
     printErr: function (text) { console.error(text); },

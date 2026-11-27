@@ -38,11 +38,18 @@ public:
     void Draw(Camera3D camera, int width = 0, int height = 0) const;
     Vector3 DirectionToSun() const { return sunDirection; }
     bool SetReflectionHeadroom(bool enabled);
+    void SetMassifYaw(float clockwiseDegrees);
+    void SetForestFlicker(const Terrain& terrain, const EnvironmentShape& shape, int seed);
+    void ClearForestFlicker();
 
 private:
     void DrawSky(Camera3D camera, int width, int height) const;
     void DrawScenery(Camera3D camera, bool includeGrass) const;
 
+    struct FlickerForest;
+    std::unique_ptr<FlickerForest> flickerForest;
+    Matrix massifTransform{};
+    float massifYaw = 0;
     EnvironmentLook look;
     bool uniformsReady = true;
     int sceneryHaze{-1}, cutoutTint{-1}, basinRadii{-1};
