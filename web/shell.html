@@ -18,11 +18,7 @@
   const statusElement = document.getElementById("status");
   const canvas = document.getElementById("canvas");
   const reducedMotion = document.getElementById("reduced-motion");
-  const systemMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
-  reducedMotion.checked = systemMotion.matches || new URLSearchParams(location.search).get("motion") === "off";
-  systemMotion.addEventListener("change", (event) => {
-    if (event.matches) reducedMotion.checked = true;
-  });
+  reducedMotion.checked = new URLSearchParams(location.search).get("motion") === "off";
   const enterMessage = "Click the canvas to enter.";
   const movementKeys = { KeyW: 1, KeyA: 2, KeyS: 4, KeyD: 8, ShiftLeft: 32, ShiftRight: 64 };
   const walkInput = {

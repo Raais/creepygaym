@@ -4,7 +4,7 @@ An experimental first-person horror game set in an alpine landscape. This browse
 
 [Play in your browser](https://raais.github.io/creepygaym/)
 
-Use a desktop browser with WebGL 2, a keyboard and a mouse. Click the scene to enter. Use **Reduce motion** below the game to skip the opening landscape effect. The preview respects your browser’s reduced-motion preference.
+Use a desktop browser with WebGL 2, a keyboard and a mouse. Click the scene to enter. Use **Reduce motion** below the game to skip the opening landscape effect. Add `?motion=off` to the play URL to load with Reduce motion already checked.
 
 - WASD — Move
 - Mouse — Look around
