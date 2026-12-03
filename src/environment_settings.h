@@ -148,3 +148,46 @@ struct EnvironmentSettings {
         return value;
     }();
 };
+
+inline EnvironmentSettings PhotorealV1() {
+    EnvironmentSettings settings;
+    settings.shape.snowShade = {0.125490203f,0.219607845f,0.494117647f};
+    settings.look.forest = {0.372549027f,0.478431374f,0.223529413f};
+    settings.look.grass = {1.0f,0.886274517f,0.0f};
+    settings.shape.sunIntensity = 1.26125371f;
+    settings.shape.ambientIntensity = 1.08221722f;
+    settings.look.shadowStrength = 1.5f;
+    settings.shape.shadowSoftness = 0.100000001f;
+    settings.look.skySaturation = 0.880910516f;
+    settings.look.gradient = 0.400000006f;
+    settings.look.nearHaze = 1.67243302f;
+    settings.look.horizon = {0.525490224f,0.678431392f,0.956862748f};
+    settings.look.sky = {0.203921571f,0.325490206f,0.603921592f};
+    settings.look.zenith = {0.0f,0.305882365f,1.0f};
+    settings.look.meadowBrightness = 1.20186019f;
+    settings.look.meadow = {0.458823532f,0.411764711f,0.203921571f};
+    settings.look.shoreWidth = 1.21316957f;
+    settings.look.shoreDampness = 1.62463725f;
+    settings.look.forestSunTint = {0.941176474f,0.819607854f,0.384313732f};
+    settings.look.forestShadeTint = {0.0666666701f,0.0666666701f,0.0509803928f};
+    settings.look.cameraExposure = 1.08444929f;
+    settings.look.cameraContrast = 0.810528278f;
+    settings.look.cameraLift = 0.0047209817f;
+    settings.look.cameraMidtone = 1.27652526f;
+    settings.look.cameraShoulder = 0.949857235f;
+    settings.look.cameraTemperature = -0.765252948f;
+    settings.look.cameraTint = -0.511160731f;
+    settings.look.cameraSaturation = 0.76287204f;
+    settings.look.cameraVibrance = -0.0773065612f;
+    settings.look.cameraHighlightChroma = 0.0f;
+    settings.look.cameraGreenHue = -11.1216507f;
+    settings.look.cameraGreenSat = 0.677641392f;
+    settings.look.cameraBlueHue = -1.86662972f;
+    settings.look.cameraBlueSat = 0.705636144f;
+    settings.look.cameraBloom = 0.138999999f;
+    settings.look.cameraVignette = 0.240569219f;
+    settings.look.cameraGrain = 0.0306966156f;
+    settings.look.cameraGrainFreeze = 1;
+    settings.look.cameraToe = 0.207124263f;
+    return settings;
+}

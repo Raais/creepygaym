@@ -25,6 +25,7 @@
     x: 0,
     y: 0,
     keys: 0,
+    toggleLook: false,
     active: () => document.pointerLockElement === canvas && document.hasFocus() && !document.hidden,
   };
   let ignoreFirstMouseMove = false;
@@ -32,6 +33,7 @@
     walkInput.x = 0;
     walkInput.y = 0;
     walkInput.keys = 0;
+    walkInput.toggleLook = false;
   }
   function releaseInput() {
     clearInput();
@@ -100,6 +102,8 @@
   });
   window.addEventListener("keydown", (event) => {
     if (event.code === "Escape") releaseInput();
+    if (event.code === "KeyG" && walkInput.active() && !event.repeat)
+      walkInput.toggleLook = !walkInput.toggleLook;
     const key = movementKeys[event.code];
     if (key && walkInput.active() && !event.repeat) walkInput.keys |= key;
   }, true);

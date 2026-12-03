@@ -73,6 +73,9 @@ if(EMSCRIPTEN)
         "SHELL:--preload-file '${runtime_assets}@/assets/runtime'"
         --shell-file ${CMAKE_SOURCE_DIR}/web/shell.html
         -sENVIRONMENT=web
+        # A look switch briefly holds both the original and replacement meshes.
+        -sALLOW_MEMORY_GROWTH=1
+        -sMAXIMUM_MEMORY=134217728
     )
     set_property(TARGET cgame APPEND PROPERTY LINK_DEPENDS
         "${CMAKE_SOURCE_DIR}/web/shell.html"

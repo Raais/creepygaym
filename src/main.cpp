@@ -78,8 +78,8 @@ struct App {
     Options options;
     std::optional<CameraPipeline> cameraPipeline;
     bool displayP3 = false;
-    EnvironmentLook startupLook;
-    EnvironmentShape startupShape;
+    EnvironmentSettings startupSettings;
+    std::optional<EnvironmentSettings> beforePhotoreal;
     Player player;
     std::optional<Player> flight;
     Terrain terrain;
@@ -372,7 +372,7 @@ bool CheckMovement(const Terrain& terrain) {
 #endif
 
 #if defined(CGAME_DEV_UI)
-bool RebuildEnvironment(App& app,const EnvironmentSettings& settings) {
+bool RebuildEnvironment(App& app,const EnvironmentSettings& settings,bool preservePose = false) {
     auto& ui = app.inspector;
     if (!ValidateEnvironment(settings,ui.status)) return false;
 
@@ -383,7 +383,9 @@ bool RebuildEnvironment(App& app,const EnvironmentSettings& settings) {
         return false;
     }
 
+    const float previousHeight = app.terrain.Height(app.player.feet.x,app.player.feet.z);
     app.terrain = terrain;
+    app.beforePhotoreal.reset();
     app.landscape->ClearForestFlicker();
     app.forestFlickerStep = -1;
     ui.applied = settings;
@@ -398,10 +400,10 @@ bool RebuildEnvironment(App& app,const EnvironmentSettings& settings) {
         const Player spawn = StartingPlayer(terrain,View::Spawn);
         app.player.feet = spawn.feet;
         TraceLog(LOG_INFO,"INSPECTOR: submerged walking position moved to spawn");
-    } else {
+    } else if (!preservePose || previousHeight != height) {
         app.player.feet.y = height;
     }
-    if (app.flight && std::abs(app.flight->feet.x) <= Terrain::halfSize &&
+    if (!preservePose && app.flight && std::abs(app.flight->feet.x) <= Terrain::halfSize &&
                       std::abs(app.flight->feet.z) <= Terrain::halfSize) {
         const float minimum = terrain.Height(app.flight->feet.x,app.flight->feet.z)+0.3f-kEyeHeight;
         if (app.flight->feet.y < minimum) {
@@ -416,6 +418,30 @@ bool RebuildEnvironment(App& app,const EnvironmentSettings& settings) {
 }
 
 #endif
+
+const EnvironmentSettings& ActiveSettings(const App& app) {
+#if defined(CGAME_DEV_UI)
+    return app.inspector.applied;
+#else
+    return app.startupSettings;
+#endif
+}
+
+void TogglePhotoreal(App& app) {
+    const bool restoring = app.beforePhotoreal.has_value();
+    const EnvironmentSettings previous = ActiveSettings(app);
+    const EnvironmentSettings next = restoring ? *app.beforePhotoreal : PhotorealV1();
+#if defined(CGAME_DEV_UI)
+    if (!RebuildEnvironment(app,next,true)) return;
+#else
+    if (!app.landscape->RebuildGeometry(app.terrain,next)) return;
+    app.startupSettings = next;
+    app.landscape->ClearForestFlicker();
+    app.forestFlickerStep = -1;
+#endif
+    if (restoring) app.beforePhotoreal.reset();
+    else app.beforePhotoreal = previous;
+}
 
 void StartMassifMotion(App& app) {
     app.initialMotionConsumed = true;
@@ -460,11 +486,7 @@ void UpdateMassifMotion(App& app) {
         if (flickerStep < 0) {
             app.landscape->ClearForestFlicker();
         } else {
-#if defined(CGAME_DEV_UI)
-            const auto& shape = app.inspector.applied.shape;
-#else
-            const auto& shape = app.startupShape;
-#endif
+            const auto& shape = ActiveSettings(app).shape;
             // Bounded deterministic sequence with distinct seeds, excluding the applied seed.
             const int seed = (shape.forestSeed+1+(flickerStep*7919)%999999)%1000000;
             app.landscape->SetForestFlicker(app.terrain,shape,seed);
@@ -566,6 +588,12 @@ bool CheckInspector(App& app) {
         roundTrip.look.cameraToe != 0) return false;
     if (!LoadEnvironment("presets/test-fixture.env",roundTrip,error) ||
         SerializeEnvironment(roundTrip) != serialized) return false;
+    if (!LoadEnvironment("presets/test-fixture.env",roundTrip,error) ||
+        SerializeEnvironment(roundTrip) != SerializeEnvironment(PhotorealV1())) return false;
+    TogglePhotoreal(app);
+    if (SerializeEnvironment(app.inspector.applied) != SerializeEnvironment(roundTrip)) return false;
+    TogglePhotoreal(app);
+    if (SerializeEnvironment(app.inspector.applied) != serialized) return false;
     if (!ParseEnvironment(serialized,roundTrip,error) || SerializeEnvironment(roundTrip) != serialized) return false;
     if (ParseEnvironment(serialized+"relief=1\n",roundTrip,error) ||
         ParseEnvironment("cgame-environment 9\n",roundTrip,error) ||
@@ -738,7 +766,9 @@ EM_JS(int, ReadBrowserInput, (float* delta), {
     HEAPF32[(delta >> 2) + 1] = input.y;
     input.x = 0;
     input.y = 0;
-    return (Module.reducedMotion() ? 128 : 0) | (input.active() ? 16 | input.keys : 0);
+    const toggle = input.toggleLook;
+    input.toggleLook = false;
+    return (Module.reducedMotion() ? 128 : 0) | (input.active() ? 16 | input.keys | (toggle ? 256 : 0) : 0);
 });
 #else
 void UpdateNativeInput(App& app, float dt) {
@@ -776,6 +806,7 @@ void UpdateNativeInput(App& app, float dt) {
         app.discardNextMouseDelta = true;
         return;
     }
+    if (app.captured && IsKeyPressed(KEY_G)) TogglePhotoreal(app);
     if (IsKeyPressed(KEY_F1)) app.showOverlay = !app.showOverlay;
     if (IsKeyPressed(KEY_F2)) {
         // Flight gets its own pose so landing never alters the walking state.
@@ -840,11 +871,7 @@ void DrawFrame(App& app, float dt, double frameStart) {
     const float fovy = LensVerticalFov(app.landscape->FocalLength(),aspect);
     const Player& view = app.flight ? *app.flight : app.player;
     const Camera3D camera = PlayerCamera(view,fovy);
-#if defined(CGAME_DEV_UI)
-    const auto& look = app.inspector.applied.look;
-#else
-    const auto& look = app.startupLook;
-#endif
+    const auto& look = ActiveSettings(app).look;
     const int phase = app.options.frameLimit > 0 || look.cameraGrainFreeze ? 0 :
                       static_cast<int>(std::fmod(GetTime()*look.cameraGrainRate,2147483647.0));
     auto cameraSettings = CameraFor(look);
@@ -941,6 +968,7 @@ bool RunBrowserFrame(double timestampMs, void* userData) {
     const int input = ReadBrowserInput(mouse);
     app.captured = (input & 16) != 0;
     app.options.reducedMotion = (input & 128) != 0;
+    if (input & 256) TogglePhotoreal(app);
     if (app.captured) {
         const float side = ((input & 8) != 0) - ((input & 2) != 0);
         const float forward = ((input & 1) != 0) - ((input & 4) != 0);
@@ -1029,8 +1057,7 @@ int main(int argc, char** argv) {
     }
 #endif
 #endif
-    app.startupLook = settings.look;
-    app.startupShape = settings.shape;
+    app.startupSettings = settings;
     const double landscapeStart = GetTime();
     app.landscape = std::make_unique<Landscape>(app.terrain,settings);
     TraceLog(LOG_INFO,"LANDSCAPE: complete initialization %.2f ms",(GetTime()-landscapeStart)*1000);
