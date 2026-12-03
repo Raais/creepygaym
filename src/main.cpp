@@ -79,7 +79,7 @@ struct App {
     std::optional<CameraPipeline> cameraPipeline;
     bool displayP3 = false;
     EnvironmentSettings startupSettings;
-    std::optional<EnvironmentSettings> beforePhotoreal;
+    int lookCycle = 0;
     Player player;
     std::optional<Player> flight;
     Terrain terrain;
@@ -385,7 +385,7 @@ bool RebuildEnvironment(App& app,const EnvironmentSettings& settings,bool preser
 
     const float previousHeight = app.terrain.Height(app.player.feet.x,app.player.feet.z);
     app.terrain = terrain;
-    app.beforePhotoreal.reset();
+    app.lookCycle = 0;
     app.landscape->ClearForestFlicker();
     app.forestFlickerStep = -1;
     ui.applied = settings;
@@ -427,10 +427,10 @@ const EnvironmentSettings& ActiveSettings(const App& app) {
 #endif
 }
 
-void TogglePhotoreal(App& app) {
-    const bool restoring = app.beforePhotoreal.has_value();
-    const EnvironmentSettings previous = ActiveSettings(app);
-    const EnvironmentSettings next = restoring ? *app.beforePhotoreal : PhotorealV1();
+void CycleLook(App& app) {
+    const int nextLook = (app.lookCycle+1)%3;
+    EnvironmentSettings next = nextLook == 0 ? EnvironmentSettings{} : StylizedV1();
+    if (nextLook == 2) next.look.cameraMode = static_cast<int>(CameraLookMode::Raw);
 #if defined(CGAME_DEV_UI)
     if (!RebuildEnvironment(app,next,true)) return;
 #else
@@ -439,8 +439,7 @@ void TogglePhotoreal(App& app) {
     app.landscape->ClearForestFlicker();
     app.forestFlickerStep = -1;
 #endif
-    if (restoring) app.beforePhotoreal.reset();
-    else app.beforePhotoreal = previous;
+    app.lookCycle = nextLook;
 }
 
 void StartMassifMotion(App& app) {
@@ -580,19 +579,24 @@ bool CheckInspector(App& app) {
         SerializeEnvironment(roundTrip) != off) return false;
     if (!LoadEnvironment("presets/test-fixture.env",roundTrip,error) ||
         roundTrip.look.cameraMode != 0 || roundTrip.look.focalLength != defaults.look.focalLength) return false;
+    const auto legacySettings = SerializeEnvironment(StylizedV1());
     const std::string migrated = SerializeEnvironment(roundTrip);
-    if (migrated.substr(0,migrated.find("cameraMode=")) != serialized.substr(0,serialized.find("cameraMode=")))
+    if (migrated.substr(0,migrated.find("cameraMode=")) != legacySettings.substr(0,legacySettings.find("cameraMode=")))
         return false;
     if (!LoadEnvironment("presets/test-fixture.env",roundTrip,error) ||
         roundTrip.look.cameraMode != 2 || roundTrip.look.cameraHeadroom != 0 ||
         roundTrip.look.cameraToe != 0) return false;
     if (!LoadEnvironment("presets/test-fixture.env",roundTrip,error) ||
-        SerializeEnvironment(roundTrip) != serialized) return false;
+        SerializeEnvironment(roundTrip) != legacySettings) return false;
     if (!LoadEnvironment("presets/test-fixture.env",roundTrip,error) ||
-        SerializeEnvironment(roundTrip) != SerializeEnvironment(PhotorealV1())) return false;
-    TogglePhotoreal(app);
-    if (SerializeEnvironment(app.inspector.applied) != SerializeEnvironment(roundTrip)) return false;
-    TogglePhotoreal(app);
+        SerializeEnvironment(roundTrip) != serialized) return false;
+    CycleLook(app);
+    if (SerializeEnvironment(app.inspector.applied) != legacySettings) return false;
+    CycleLook(app);
+    auto raw = StylizedV1();
+    raw.look.cameraMode = static_cast<int>(CameraLookMode::Raw);
+    if (SerializeEnvironment(app.inspector.applied) != SerializeEnvironment(raw)) return false;
+    CycleLook(app);
     if (SerializeEnvironment(app.inspector.applied) != serialized) return false;
     if (!ParseEnvironment(serialized,roundTrip,error) || SerializeEnvironment(roundTrip) != serialized) return false;
     if (ParseEnvironment(serialized+"relief=1\n",roundTrip,error) ||
@@ -806,7 +810,7 @@ void UpdateNativeInput(App& app, float dt) {
         app.discardNextMouseDelta = true;
         return;
     }
-    if (app.captured && IsKeyPressed(KEY_G)) TogglePhotoreal(app);
+    if (app.captured && IsKeyPressed(KEY_G)) CycleLook(app);
     if (IsKeyPressed(KEY_F1)) app.showOverlay = !app.showOverlay;
     if (IsKeyPressed(KEY_F2)) {
         // Flight gets its own pose so landing never alters the walking state.
@@ -968,7 +972,7 @@ bool RunBrowserFrame(double timestampMs, void* userData) {
     const int input = ReadBrowserInput(mouse);
     app.captured = (input & 16) != 0;
     app.options.reducedMotion = (input & 128) != 0;
-    if (input & 256) TogglePhotoreal(app);
+    if (input & 256) CycleLook(app);
     if (app.captured) {
         const float side = ((input & 8) != 0) - ((input & 2) != 0);
         const float forward = ((input & 1) != 0) - ((input & 4) != 0);

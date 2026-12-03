@@ -3,7 +3,6 @@
 #include <raylib.h>
 #include <string>
 
-// Shared defaults for the landscape preview.
 inline constexpr float historicalFocalLengthMm = 17.537014f;
 
 struct CameraLook {
@@ -114,80 +113,90 @@ struct EnvironmentShape {
     float lakeX = 59, lakeZ = 30, basinDepth = 4.75250673f;
 };
 
+inline EnvironmentLook StylizedV1Look() {
+    EnvironmentLook value;
+    value.cameraMode = 5;
+    value.cameraResolution = 3;
+    value.cameraPoint = 1;
+    value.cameraExposure = 0.870163918f;
+    value.cameraContrast = 0.709300578f;
+    value.cameraLift = 0.00499999989f;
+    value.cameraMidtone = 0.79055059f;
+    value.cameraTemperature = -0.738653302f;
+    value.cameraSaturation = 0.820535779f;
+    value.cameraHighlightChroma = 0.224097848f;
+    value.cameraGreenSat = 0.699999988f;
+    value.cameraBlueSat = 0.639999986f;
+    value.cameraGrade = 0.998186409f;
+    value.cameraSharpen = 0.349999994f;
+    value.cameraBloom = 0.139983267f;
+    value.cameraBloomThreshold = 0.723284066f;
+    value.cameraHalation = 0.0900000036f;
+    value.cameraVignette = 0.100000001f;
+    value.cameraAberration = 2.0f;
+    value.cameraGrainMode = 1;
+    value.cameraGrain = 0.0270000007f;
+    value.cameraToe = 0.237862721f;
+    value.cameraShafts = 0.0291178375f;
+    value.cameraShaftSpread = 0.485430628f;
+    value.cameraShaftDensity = 0.874348998f;
+    value.cameraVeilingGlare = 0.150000006f;
+    return value;
+}
+
+inline EnvironmentShape PhotorealV1Shape() {
+    EnvironmentShape value;
+    value.snowShade = {0.125490203f,0.219607845f,0.494117647f};
+    value.sunIntensity = 1.26125371f;
+    value.ambientIntensity = 1.08221722f;
+    value.shadowSoftness = 0.100000001f;
+    return value;
+}
+
+inline EnvironmentLook PhotorealV1Look() {
+    EnvironmentLook value = StylizedV1Look();
+    value.forest = {0.372549027f,0.478431374f,0.223529413f};
+    value.grass = {1.0f,0.886274517f,0.0f};
+    value.shadowStrength = 1.5f;
+    value.skySaturation = 0.880910516f;
+    value.gradient = 0.400000006f;
+    value.nearHaze = 1.67243302f;
+    value.horizon = {0.525490224f,0.678431392f,0.956862748f};
+    value.sky = {0.203921571f,0.325490206f,0.603921592f};
+    value.zenith = {0.0f,0.305882365f,1.0f};
+    value.meadowBrightness = 1.20186019f;
+    value.meadow = {0.458823532f,0.411764711f,0.203921571f};
+    value.shoreWidth = 1.21316957f;
+    value.shoreDampness = 1.62463725f;
+    value.forestSunTint = {0.941176474f,0.819607854f,0.384313732f};
+    value.forestShadeTint = {0.0666666701f,0.0666666701f,0.0509803928f};
+    value.cameraExposure = 1.08444929f;
+    value.cameraContrast = 0.810528278f;
+    value.cameraLift = 0.0047209817f;
+    value.cameraMidtone = 1.27652526f;
+    value.cameraShoulder = 0.949857235f;
+    value.cameraTemperature = -0.765252948f;
+    value.cameraTint = -0.511160731f;
+    value.cameraSaturation = 0.76287204f;
+    value.cameraVibrance = -0.0773065612f;
+    value.cameraHighlightChroma = 0.0f;
+    value.cameraGreenHue = -11.1216507f;
+    value.cameraGreenSat = 0.677641392f;
+    value.cameraBlueHue = -1.86662972f;
+    value.cameraBlueSat = 0.705636144f;
+    value.cameraBloom = 0.138999999f;
+    value.cameraVignette = 0.240569219f;
+    value.cameraGrain = 0.0306966156f;
+    value.cameraGrainFreeze = 1;
+    value.cameraToe = 0.207124263f;
+    return value;
+}
+
 struct EnvironmentSettings {
-    EnvironmentShape shape;
-    // Owner defaults. Named camera profiles still start from CameraLook.
-    EnvironmentLook look = [] {
-        EnvironmentLook value;
-        value.cameraMode = 5;
-        value.cameraResolution = 3;
-        value.cameraPoint = 1;
-        value.cameraExposure = 0.870163918f;
-        value.cameraContrast = 0.709300578f;
-        value.cameraLift = 0.00499999989f;
-        value.cameraMidtone = 0.79055059f;
-        value.cameraTemperature = -0.738653302f;
-        value.cameraSaturation = 0.820535779f;
-        value.cameraHighlightChroma = 0.224097848f;
-        value.cameraGreenSat = 0.699999988f;
-        value.cameraBlueSat = 0.639999986f;
-        value.cameraGrade = 0.998186409f;
-        value.cameraSharpen = 0.349999994f;
-        value.cameraBloom = 0.139983267f;
-        value.cameraBloomThreshold = 0.723284066f;
-        value.cameraHalation = 0.0900000036f;
-        value.cameraVignette = 0.100000001f;
-        value.cameraAberration = 2.0f;
-        value.cameraGrainMode = 1;
-        value.cameraGrain = 0.0270000007f;
-        value.cameraToe = 0.237862721f;
-        value.cameraShafts = 0.0291178375f;
-        value.cameraShaftSpread = 0.485430628f;
-        value.cameraShaftDensity = 0.874348998f;
-        value.cameraVeilingGlare = 0.150000006f;
-        return value;
-    }();
+    EnvironmentShape shape = PhotorealV1Shape();
+    EnvironmentLook look = PhotorealV1Look();
 };
 
-inline EnvironmentSettings PhotorealV1() {
-    EnvironmentSettings settings;
-    settings.shape.snowShade = {0.125490203f,0.219607845f,0.494117647f};
-    settings.look.forest = {0.372549027f,0.478431374f,0.223529413f};
-    settings.look.grass = {1.0f,0.886274517f,0.0f};
-    settings.shape.sunIntensity = 1.26125371f;
-    settings.shape.ambientIntensity = 1.08221722f;
-    settings.look.shadowStrength = 1.5f;
-    settings.shape.shadowSoftness = 0.100000001f;
-    settings.look.skySaturation = 0.880910516f;
-    settings.look.gradient = 0.400000006f;
-    settings.look.nearHaze = 1.67243302f;
-    settings.look.horizon = {0.525490224f,0.678431392f,0.956862748f};
-    settings.look.sky = {0.203921571f,0.325490206f,0.603921592f};
-    settings.look.zenith = {0.0f,0.305882365f,1.0f};
-    settings.look.meadowBrightness = 1.20186019f;
-    settings.look.meadow = {0.458823532f,0.411764711f,0.203921571f};
-    settings.look.shoreWidth = 1.21316957f;
-    settings.look.shoreDampness = 1.62463725f;
-    settings.look.forestSunTint = {0.941176474f,0.819607854f,0.384313732f};
-    settings.look.forestShadeTint = {0.0666666701f,0.0666666701f,0.0509803928f};
-    settings.look.cameraExposure = 1.08444929f;
-    settings.look.cameraContrast = 0.810528278f;
-    settings.look.cameraLift = 0.0047209817f;
-    settings.look.cameraMidtone = 1.27652526f;
-    settings.look.cameraShoulder = 0.949857235f;
-    settings.look.cameraTemperature = -0.765252948f;
-    settings.look.cameraTint = -0.511160731f;
-    settings.look.cameraSaturation = 0.76287204f;
-    settings.look.cameraVibrance = -0.0773065612f;
-    settings.look.cameraHighlightChroma = 0.0f;
-    settings.look.cameraGreenHue = -11.1216507f;
-    settings.look.cameraGreenSat = 0.677641392f;
-    settings.look.cameraBlueHue = -1.86662972f;
-    settings.look.cameraBlueSat = 0.705636144f;
-    settings.look.cameraBloom = 0.138999999f;
-    settings.look.cameraVignette = 0.240569219f;
-    settings.look.cameraGrain = 0.0306966156f;
-    settings.look.cameraGrainFreeze = 1;
-    settings.look.cameraToe = 0.207124263f;
-    return settings;
+inline EnvironmentSettings StylizedV1() {
+    return {EnvironmentShape{},StylizedV1Look()};
 }
