@@ -6,6 +6,10 @@
 inline constexpr float historicalFocalLengthMm = 17.537014f;
 
 struct CameraLook {
+    float aeStrength = 0, aeReference = -2.8f;
+    float aeDarkenLimit = 0.9f, aeBrightenLimit = 0.65f;
+    float aeDarkenTime = 0.55f, aeBrightenTime = 0.85f;
+    float sunRecovery = 0, sunAttackTime = 0.18f, sunReleaseTime = 0.7f;
     int cameraMode = 2;
     int cameraResolution = 0;
     int cameraHeadroom = 1;
@@ -192,9 +196,23 @@ inline EnvironmentLook PhotorealV1Look() {
     return value;
 }
 
+inline EnvironmentLook Photoreal2Look() {
+    EnvironmentLook value = PhotorealV1Look();
+    value.aeStrength = 0.570638001f;
+    value.aeReference = -3.06184912f;
+    value.aeDarkenLimit = 2.0f;
+    value.aeBrightenLimit = 2.0f;
+    value.aeDarkenTime = 0.550000012f;
+    value.aeBrightenTime = 0.850000024f;
+    value.sunRecovery = 0.0327455364f;
+    value.sunAttackTime = 0.440562218f;
+    value.sunReleaseTime = 0.556208134f;
+    return value;
+}
+
 struct EnvironmentSettings {
     EnvironmentShape shape = PhotorealV1Shape();
-    EnvironmentLook look = PhotorealV1Look();
+    EnvironmentLook look = Photoreal2Look();
 };
 
 inline EnvironmentSettings StylizedV1() {

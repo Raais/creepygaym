@@ -84,6 +84,70 @@ void main() {
 }
 )";
 
+constexpr char meterFragment[] = R"(
+out vec4 pixel;
+uniform highp sampler2D texture0;
+uniform highp sampler2D historyMap;
+uniform highp sampler2D sunDepth;
+uniform vec4 limits; // strength, reference, maximum darken, maximum brighten
+uniform vec4 timeConstants;
+uniform vec4 sun; // UV, angle envelope, depth available
+uniform vec2 clockState; // dt, history valid
+
+vec3 linearSample(vec3 v) {
+    v = max(v,0.0);
+    return mix(v/12.92,pow((v+0.055)/1.055,vec3(2.4)),step(vec3(0.04045),v));
+}
+float unpackWord(vec2 value) {
+    return dot(floor(value*255.0+0.5),vec2(256,1));
+}
+vec2 packWord(float code) {
+    return vec2(floor(code/256.0),mod(code,256.0))/255.0;
+}
+float approach(float current,float target,float tau) {
+    float value = mix(current,target,1.0-exp(-clockState.x/tau));
+    return clockState.x > 0.0 && abs(value-target)<0.004 ? target : value;
+}
+void main() {
+    ivec2 size = textureSize(texture0,0);
+    float total = 0.0;
+    float weights = 0.0;
+    if (limits.x > 0.0) {
+        for (int y=0;y<9;++y) for (int x=0;x<16;++x) {
+            vec2 uv = (vec2(x,y)+0.5)/vec2(16,9);
+            vec2 centered = (uv-0.5)*vec2(2.0*float(size.x)/float(size.y),2.0);
+            float weight = 0.25+0.75*exp(-2.0*dot(centered,centered));
+            vec3 rgb = texelFetch(texture0,ivec2(uv*vec2(size)),0).rgb;
+            float lum = dot(linearSample(rgb),vec3(0.2126,0.7152,0.0722));
+            total += weight*clamp(log2(max(lum,0.0001)),-8.0,2.0);
+            weights += weight;
+        }
+    }
+    float difference = limits.y-total/max(weights,1.0);
+    float target = clamp(limits.x*sign(difference)*max(abs(difference)-0.09,0.0),-limits.z,limits.w);
+    vec4 previous = texelFetch(historyMap,ivec2(0),0);
+    float ev = clockState.y > 0.0 ? (unpackWord(previous.rg)-32768.0)*2.0/32767.0 : 0.0;
+    float overload = clockState.y > 0.0 ? unpackWord(previous.ba)/65535.0 : 0.0;
+    float visible = 0.0;
+    if (sun.z > 0.0 && sun.w > 0.0) {
+        ivec2 depthSize = textureSize(sunDepth,0);
+        ivec2 center = ivec2(sun.xy*vec2(depthSize));
+        const ivec2 offsets[5] = ivec2[5](ivec2(0),ivec2(2,0),ivec2(-2,0),ivec2(0,2),ivec2(0,-2));
+        for (int i=0;i<5;++i) {
+            ivec2 p = center+offsets[i];
+            if (all(greaterThanEqual(p,ivec2(0))) && all(lessThan(p,depthSize)))
+                visible += step(1.0,texelFetch(sunDepth,p,0).r)*0.2;
+        }
+    }
+    ev = limits.x > 0.0 ? approach(ev,target,target<ev ? timeConstants.x : timeConstants.y) : 0.0;
+    float solar = sun.z*visible;
+    overload = sun.w < 0.0 ? 0.0 : approach(overload,solar,solar>overload ? timeConstants.z : timeConstants.w);
+    float evCode = floor(clamp(ev,-2.0,2.0)*16383.5+32768.5);
+    float glareCode = floor(clamp(overload,0.0,1.0)*65535.0+0.5);
+    pixel = vec4(packWord(evCode),packWord(glareCode));
+}
+)";
+
 constexpr char fragment[] = R"(
 in vec2 fragTexCoord;
 out vec4 pixel;
@@ -92,6 +156,8 @@ uniform vec2 texel;
 uniform int mode;
 uniform int outputP3;
 uniform float exposure;
+uniform highp sampler2D adaptationMap;
+uniform vec2 adaptation; // active, broad veil amount
 uniform int phase;
 uniform vec4 grade[7];
 uniform vec4 optics[4];
@@ -173,7 +239,15 @@ void main() {
         vec2 offset = (uv-projectedSun.xy)*vec2(1.78,1.0);
         color += vec3(1.0,0.96,0.85)*projectedSun.w*exp(-12.0*dot(offset,offset));
     }
-    color *= exp2(exposure);
+    if (adaptation.x > 0.0) {
+        vec4 bytes = floor(texelFetch(adaptationMap,ivec2(0),0)*255.0+0.5);
+        float correction = (dot(bytes.rg,vec2(256,1))-32768.0)*2.0/32767.0;
+        float overload = dot(bytes.ba,vec2(256,1))/65535.0;
+        color *= exp2(exposure+correction);
+        color += vec3(1.0,0.96,0.90)*(overload*adaptation.y);
+    } else {
+        color *= exp2(exposure);
+    }
     float luminance = luma(color);
     if (mode >= 2) {
         vec3 ungraded = color;
@@ -262,6 +336,8 @@ void main() {
 } // namespace
 
 CameraPipeline::~CameraPipeline() {
+    for (auto& target : history) if (target.id) UnloadRenderTexture(target);
+    if (meter.id && meter.id != rlGetShaderIdDefault()) UnloadShader(meter);
     if (scene.id) UnloadRenderTexture(scene);
     if (lut.id) UnloadTexture(lut);
     if (shafts.id) UnloadRenderTexture(shafts);
@@ -269,21 +345,141 @@ CameraPipeline::~CameraPipeline() {
     if (composite.id && composite.id != rlGetShaderIdDefault()) UnloadShader(composite);
 }
 
+void CameraPipeline::UpdateAdaptation(const EnvironmentLook& look, Vector3 sun, float dt) {
+    if (!meterAttempted) {
+        meterAttempted = true;
+        meter = LoadShaderFromMemory(nullptr,(std::string(version)+meterFragment).c_str());
+        if (meter.id && meter.id != rlGetShaderIdDefault()) {
+            constexpr const char* names[]{"historyMap","sunDepth","limits","timeConstants","sun","clockState"};
+            for (int i=0;i<6;++i) meterUniforms[i] = GetShaderLocation(meter,names[i]);
+            for (auto& target : history) {
+                target = LoadCameraTarget(1,1,false);
+                if (!target.id) break;
+                SetTextureFilter(target.texture,TEXTURE_FILTER_POINT);
+                BeginTextureMode(target);
+                ClearBackground({128,0,0,0});
+                EndTextureMode();
+            }
+        }
+        if (!history[1].id) {
+            if (history[0].id) UnloadRenderTexture(history[0]);
+            history[0] = {};
+            TraceLog(LOG_WARNING,"CAMERA: exposure meter unavailable, using fixed exposure");
+        }
+    }
+    if (!history[1].id) return;
+
+    // A suspended frame discards history rather than integrating the stall.
+    const bool validTime = std::isfinite(dt) && dt >= 0 && dt <= 0.25f;
+    const Vector2 clock{validTime && meterValid ? std::min(dt,0.1f) : 0.0f,
+                        validTime && meterValid ? 1.0f : 0.0f};
+    const Vector4 limits{look.aeStrength,look.aeReference,look.aeDarkenLimit,look.aeBrightenLimit};
+    const Vector4 times{look.aeDarkenTime,look.aeBrightenTime,look.sunAttackTime,look.sunReleaseTime};
+    const Vector4 visibility{sun.x,sun.y,look.sunRecovery > 0 ? sun.z : 0,look.sunRecovery <= 0 ? -1.0f : (effectiveDepth ? 1.0f : 0.0f)};
+    SetShaderValue(meter,meterUniforms[2],&limits,SHADER_UNIFORM_VEC4);
+    SetShaderValue(meter,meterUniforms[3],&times,SHADER_UNIFORM_VEC4);
+    SetShaderValue(meter,meterUniforms[4],&visibility,SHADER_UNIFORM_VEC4);
+    SetShaderValue(meter,meterUniforms[5],&clock,SHADER_UNIFORM_VEC2);
+    BeginTextureMode(history[1-historyIndex]);
+    BeginShaderMode(meter);
+    SetShaderValueTexture(meter,meterUniforms[0],history[historyIndex].texture);
+    SetShaderValueTexture(meter,meterUniforms[1],effectiveDepth ? scene.depth : scene.texture);
+    rlDisableColorBlend();
+    DrawTexturePro(scene.texture,{0,0,1,1},{0,0,1,1},{},0,WHITE);
+    EndShaderMode(); // Flush the pixel before restoring alpha blending.
+    rlEnableColorBlend();
+    EndTextureMode();
+    historyIndex = 1-historyIndex;
+    meterActive = meterValid = true;
+}
+
+#if defined(CGAME_DEV_UI)
+Vector2 CameraPipeline::ReadAdaptation() const {
+    if (!meterActive) return {};
+    rlDrawRenderBatchActive();
+    const Image image = LoadImageFromTexture(history[historyIndex].texture);
+    if (!IsImageValid(image)) return {};
+    const Color p = GetImageColor(image,0,0);
+    UnloadImage(image);
+    return {(p.r*256+p.g-32768)*2.0f/32767,(p.b*256+p.a)/65535.0f};
+}
+bool CameraPipeline::CheckAdaptationMeter() {
+    CameraPipeline pipeline;
+    pipeline.scene = LoadCameraTarget(32,18,false);
+    if (!pipeline.scene.id) return false;
+    EnvironmentLook look;
+    look.aeStrength = 0.5f;
+    look.aeReference = -2;
+    look.aeDarkenLimit = 2;
+    look.aeBrightenLimit = 2;
+    look.aeDarkenTime = 0.5f;
+    look.aeBrightenTime = 0.5f;
+    const auto fill = [&](Color color) {
+        BeginTextureMode(pipeline.scene);
+        ClearBackground(color);
+        EndTextureMode();
+    };
+    bool ok = true;
+    for (int rate : {20,30,60}) {
+        for (Color color : {WHITE,BLACK}) {
+            fill(color);
+            const float target = color.r ? -0.955f : 2.0f;
+            pipeline.ResetAdaptation();
+            pipeline.UpdateAdaptation(look,{},0);
+            ok = ok && pipeline.ReadAdaptation().x == 0;
+            float previous = 0;
+            for (int i=1;i<=rate*3/2;++i) {
+                pipeline.UpdateAdaptation(look,{},1.0f/rate);
+                if (i%5 != 0 && i!=rate*3/2) continue;
+                const float state = pipeline.ReadAdaptation().x;
+                const float expected = target*(1-std::exp(-2.0f*i/rate));
+                ok = ok && std::abs(state-expected)<0.006f &&
+                     std::abs(state)>=std::abs(previous) && std::abs(state)<=std::abs(target);
+                if (i==rate*3/2) TraceLog(LOG_INFO,"ADAPT step rate=%d rgb=%d state=%.5f expected=%.5f",rate,color.r,state,expected);
+                previous = state;
+            }
+            pipeline.UpdateAdaptation(look,{},0.4f);
+            ok = ok && pipeline.ReadAdaptation().x == 0;
+        }
+    }
+
+    float centerResponse = 0;
+    for (bool brightCenter : {true,false}) {
+        fill(BLACK);
+        BeginTextureMode(pipeline.scene);
+        DrawRectangle(brightCenter ? 8 : 0,4,16,10,WHITE);
+        EndTextureMode();
+        pipeline.ResetAdaptation();
+        for (int i=0;i<75;++i) pipeline.UpdateAdaptation(look,{},i%2 ? 0.045f : 0.023f);
+        const float state = pipeline.ReadAdaptation().x;
+        TraceLog(LOG_INFO,"ADAPT brightCenter=%d correction=%.5f",brightCenter,state);
+        if (brightCenter) centerResponse = state;
+        else ok = ok && state > centerResponse+0.2f;
+    }
+    TraceLog(ok ? LOG_INFO : LOG_ERROR,"ADAPT synthetic meter, packing and step response %s",ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+#endif
+
 void CameraPipeline::DrawWorld(Landscape& landscape, Camera3D camera,
-                               const CameraSettings& settings, const EnvironmentLook& look, bool displayP3, int frame) {
+                               const CameraSettings& settings, const EnvironmentLook& look, bool displayP3, int frame, float dt, bool suppressAdaptation) {
+    meterActive = false;
     active = settings.mode != CameraLookMode::Raw;
     if (active && !shaderAttempted) {
         shaderAttempted = true;
         composite = LoadShaderFromMemory(nullptr,(std::string(version)+fragment).c_str());
-        constexpr const char* names[]{"mode","outputP3","texel","exposure","phase","grade","optics","grain","colorLut","lutSize","lutStrength","shaftMap","projectedSun","scatteringTint"};
-        for (int i=0;i<14;++i) uniforms[i] = GetShaderLocation(composite,names[i]);
+        constexpr const char* names[]{"mode","outputP3","texel","exposure","phase","grade","optics","grain","colorLut","lutSize","lutStrength","shaftMap","projectedSun","scatteringTint","adaptationMap","adaptation"};
+        for (int i=0;i<16;++i) uniforms[i] = GetShaderLocation(composite,names[i]);
         if (composite.id == rlGetShaderIdDefault())
             TraceLog(LOG_WARNING,"CAMERA: shader unavailable, using direct legacy output");
     }
     active = active && composite.id && composite.id != rlGetShaderIdDefault();
     const bool effects = settings.mode != CameraLookMode::Identity;
-    const bool wantDepth = effects && look.cameraShafts > 0;
-    if (active && wantDepth && !shaftAttempted) {
+    const bool temporal = effects && !suppressAdaptation && (look.aeStrength > 0 || look.sunRecovery > 0);
+    if (!active || !temporal) meterValid = false;
+    const bool wantShafts = effects && look.cameraShafts > 0;
+    if (active && wantShafts && !shaftAttempted) {
         shaftAttempted = true;
         scatter = LoadShaderFromMemory(nullptr,(std::string(version)+scatterFragment).c_str());
         if (scatter.id && scatter.id != rlGetShaderIdDefault()) {
@@ -293,9 +489,11 @@ void CameraPipeline::DrawWorld(Landscape& landscape, Camera3D camera,
             if (shafts.id) SetTextureFilter(shafts.texture,TEXTURE_FILTER_BILINEAR);
         }
     }
-    const bool needDepth = wantDepth && shafts.id;
+    const bool drawShafts = wantShafts && shafts.id;
+    const bool needDepth = drawShafts || (effects && look.sunRecovery > 0);
     if (active && (settings.width != requestedWidth || settings.halfFloat != requestedHalfFloat ||
                    needDepth != requestedDepth)) {
+        meterValid = false;
         requestedWidth = settings.width;
         requestedHalfFloat = settings.halfFloat;
         requestedDepth = needDepth;
@@ -322,7 +520,7 @@ void CameraPipeline::DrawWorld(Landscape& landscape, Camera3D camera,
             next = LoadCameraTarget(settings.width,height,false,depth);
         }
         if (requestedDepth && !depth)
-            TraceLog(LOG_WARNING,"CAMERA: depth texture unavailable, sun shafts disabled");
+            TraceLog(LOG_WARNING,"CAMERA: depth texture unavailable, sun visibility effects disabled");
         if (IsRenderTextureValid(next)) {
             if (scene.id) UnloadRenderTexture(scene);
             scene = next;
@@ -390,7 +588,8 @@ void CameraPipeline::DrawWorld(Landscape& landscape, Camera3D camera,
         EndTextureMode();
 
         projectedSun = {};
-        if (effects && ((needDepth && effectiveDepth) || look.cameraVeilingGlare > 0)) {
+        Vector3 meterSun{};
+        if (effects && ((needDepth && effectiveDepth) || look.cameraVeilingGlare > 0 || temporal)) {
             const Vector3 sun = landscape.DirectionToSun();
             if (Vector3DotProduct(sun,Vector3Subtract(camera.target,camera.position)) > 0) {
                 const Vector2 p = GetWorldToScreenEx(Vector3Add(camera.position,Vector3Scale(sun,100)),camera,w,h);
@@ -398,7 +597,11 @@ void CameraPipeline::DrawWorld(Landscape& landscape, Camera3D camera,
                 const float y = 1-p.y/h;
                 const float edge = std::max(std::abs(x-0.5f),std::abs(y-0.5f));
                 const float fade = std::clamp((0.66f-edge)/0.23f,0.0f,1.0f);
-                projectedSun = {x,y,needDepth && effectiveDepth ? fade*look.cameraShafts : 0,fade*look.cameraVeilingGlare};
+                if (std::isfinite(x) && std::isfinite(y)) {
+                    const float radius = std::hypot((x-0.5f)*w/h,y-0.5f);
+                    meterSun = {x,y,std::clamp(1.0f-radius/0.5f,0.0f,1.0f)};
+                }
+                projectedSun = {x,y,drawShafts && effectiveDepth ? fade*look.cameraShafts : 0,fade*look.cameraVeilingGlare};
             }
         }
         if (projectedSun.z > 0) {
@@ -412,6 +615,9 @@ void CameraPipeline::DrawWorld(Landscape& landscape, Camera3D camera,
             EndTextureMode();
             shaftsVisible = true;
         }
+        if (temporal) UpdateAdaptation(look,meterSun,dt);
+        const Vector2 temporalValues{meterActive ? 1.0f : 0.0f,look.sunRecovery};
+        SetShaderValue(composite,uniforms[15],&temporalValues,SHADER_UNIFORM_VEC2);
         SetShaderValue(composite,uniforms[12],&projectedSun,SHADER_UNIFORM_VEC4);
         SetShaderValue(composite,uniforms[13],&look.cameraShaftTint,SHADER_UNIFORM_VEC3);
     }
@@ -425,6 +631,7 @@ void CameraPipeline::Present() const {
     BeginShaderMode(composite);
     if (lut.id) SetShaderValueTexture(composite,uniforms[8],lut);
     if (shaftsVisible) SetShaderValueTexture(composite,uniforms[11],shafts.texture);
+    if (meterActive) SetShaderValueTexture(composite,uniforms[14],history[historyIndex].texture);
     DrawTexturePro(scene.texture,
                    {0,0,float(scene.texture.width),-float(scene.texture.height)},
                    {0,0,float(GetScreenWidth()),float(GetScreenHeight())},{},0,WHITE);

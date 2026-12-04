@@ -34,8 +34,13 @@ public:
     CameraPipeline& operator=(const CameraPipeline&) = delete;
 
     void DrawWorld(Landscape& landscape, Camera3D camera, const CameraSettings& settings, const EnvironmentLook& look,
-                   bool displayP3, int frame);
+                   bool displayP3, int frame, float dt = 0, bool suppressAdaptation = false);
     void Present() const;
+    void ResetAdaptation() { meterValid = false; }
+#if defined(CGAME_DEV_UI)
+    Vector2 ReadAdaptation() const;
+    static bool CheckAdaptationMeter();
+#endif
     void RequestLutReload() { reloadLut = true; }
     const char* EffectiveFormat() const;
     const std::string& EffectiveLut() const { return effectiveLut; }
@@ -44,6 +49,13 @@ public:
     int SceneHeight() const { return active ? scene.texture.height : 0; }
 
 private:
+    void UpdateAdaptation(const EnvironmentLook& look, Vector3 sun, float dt);
+    RenderTexture2D history[2]{};
+    Shader meter{};
+    int meterUniforms[6]{};
+    int historyIndex = 0;
+    bool meterAttempted = false;
+    bool meterValid = false, meterActive = false;
     RenderTexture2D scene{};
     Shader composite{};
     RenderTexture2D shafts{};
@@ -66,7 +78,7 @@ private:
     std::string requestedLut = "none";
     std::string effectiveLut = "none";
     std::string lutHash;
-    int uniforms[14]{};
+    int uniforms[16]{};
     bool reloadLut = false;
     int previousFilter = -1;
 };
