@@ -198,6 +198,8 @@ inline EnvironmentLook PhotorealV1Look() {
 
 inline EnvironmentLook Photoreal2Look() {
     EnvironmentLook value = PhotorealV1Look();
+    value.cameraGreenSat = 0.64f;
+    value.cameraBlueSat = 0.89f;
     value.aeStrength = 0.570638001f;
     value.aeReference = -3.06184912f;
     value.aeDarkenLimit = 2.0f;
