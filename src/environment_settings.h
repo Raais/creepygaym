@@ -259,9 +259,15 @@ inline EnvironmentLook PhotorealV6Look() {
     return value;
 }
 
+inline EnvironmentLook PhotorealV7Look() {
+    EnvironmentLook value = PhotorealV6Look();
+    value.cameraResolution = 2;
+    return value;
+}
+
 struct EnvironmentSettings {
     EnvironmentShape shape = PhotorealV1Shape();
-    EnvironmentLook look = PhotorealV6Look();
+    EnvironmentLook look = PhotorealV7Look();
 };
 
 inline EnvironmentSettings StylizedV1() {
