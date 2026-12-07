@@ -13,8 +13,11 @@ if(CGAME_PUBLIC_BUILD)
         message(FATAL_ERROR "The public preview requires an Emscripten Release build with CGAME_DEV_UI=OFF")
     endif()
     set(CUSTOMIZE_BUILD ON CACHE BOOL "" FORCE)
-    set(USE_AUDIO OFF CACHE BOOL "" FORCE)
-    set(SUPPORT_MODULE_RAUDIO OFF CACHE BOOL "" FORCE)
+    set(USE_AUDIO ON CACHE BOOL "" FORCE)
+    set(SUPPORT_MODULE_RAUDIO ON CACHE BOOL "" FORCE)
+    foreach(format MP3 QOA FLAC XM MOD)
+        set(SUPPORT_FILEFORMAT_${format} OFF CACHE BOOL "" FORCE)
+    endforeach()
 endif()
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
@@ -44,7 +47,7 @@ FetchContent_Declare(raylib
 )
 FetchContent_MakeAvailable(raylib)
 
-add_executable(cgame src/main.cpp src/landscape.cpp src/camera_pipeline.cpp)
+add_executable(cgame src/main.cpp src/landscape.cpp src/camera_pipeline.cpp src/environment_audio.cpp)
 target_link_libraries(cgame PRIVATE raylib)
 target_compile_options(cgame PRIVATE -Wall -Wextra)
 

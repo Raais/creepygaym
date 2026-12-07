@@ -9,7 +9,7 @@ Use a desktop browser with WebGL 2, a keyboard and a mouse. Click the scene to e
 - WASD — Move
 - Mouse — Look around
 - Shift — Sprint
-- G — Cycle styles
+- G — Cycle Photoreal V7, Stylized V1 and Raw
 - Esc — Release the mouse
 
 ## Build and run locally
@@ -26,3 +26,5 @@ Open [the local preview](http://localhost:8080/). Build dependencies are downloa
 ## Credits
 
 See [Third-party notices](THIRD_PARTY_NOTICES.txt) for libraries and artwork. Third-party licenses apply to their respective components.
+
+Click the game to start audio. Press **M** to mute or unmute. Use the browser’s **Volume** slider to adjust the mix.

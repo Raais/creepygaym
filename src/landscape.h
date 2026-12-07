@@ -22,6 +22,8 @@ struct Terrain {
 bool CheckCrownExposure();
 #endif
 
+struct AudioHabitat;
+
 class Landscape {
 public:
     explicit Landscape(const Terrain& terrain, const EnvironmentSettings& settings = {});
@@ -32,6 +34,7 @@ public:
     Landscape& operator=(const Landscape&) = delete;
 
     bool Ready() const;
+    AudioHabitat SoundHabitat(const Terrain& terrain,float x,float z) const;
     float FocalLength() const { return look.focalLength; }
     // Called before BeginDrawing; the reflection uses its own framebuffer.
     void RenderReflection(Camera3D camera) const;

@@ -13,7 +13,7 @@
 </head>
 <body>
 <canvas id="canvas" tabindex="-1" oncontextmenu="event.preventDefault()"></canvas>
-<div><span id="status">Loading...</span> · <span>G cycle styles</span></div>
+<div><span id="status">Loading...</span> · <span>G cycle styles · M mute</span> · <label>Volume <input id="audio-volume" type="range" min="0" max="1" step="0.05" value="0.8"></label></div>
 <script>
   const statusElement = document.getElementById("status");
   const canvas = document.getElementById("canvas");
@@ -27,7 +27,13 @@
     toggleLook: false,
     active: () => document.pointerLockElement === canvas && document.hasFocus() && !document.hidden,
   };
+  const volume = document.getElementById("audio-volume");
+  let muted = false;
   let ignoreFirstMouseMove = false;
+  function resumeAudio() {
+    for (const device of window.miniaudio?.devices ?? [])
+      if (device?.webaudio?.state === "suspended") device.webaudio.resume().catch(() => {});
+  }
   function clearInput() {
     walkInput.x = 0;
     walkInput.y = 0;
@@ -66,13 +72,16 @@
     walkInput,
     reducedMotion: () => reducedMotion,
     configureCanvasGamut,
+    audioVolume: () => Number(volume.value),
+    audioMuted: () => muted,
     print: function (text) { console.log(text); },
     printErr: function (text) { console.error(text); },
     onAbort: function () { statusElement.textContent = "Could not start the preview. Check WebGL 2 support and reload."; },
     setStatus: function (text) { if (text) statusElement.textContent = text; },
     onRuntimeInitialized: function () {
       statusElement.textContent = enterMessage;
-      canvas.addEventListener("click", () => {
+      canvas.addEventListener("click", (event) => {
+        if (event.isTrusted) resumeAudio();
         canvas.focus();
         if (document.pointerLockElement === canvas) return;
         canvas.requestPointerLock()?.catch(() => {
@@ -101,6 +110,7 @@
   });
   window.addEventListener("keydown", (event) => {
     if (event.code === "Escape") releaseInput();
+    if (event.code === "KeyM" && !event.repeat && (walkInput.active() || document.activeElement === canvas)) muted = !muted;
     if (event.code === "KeyG" && walkInput.active() && !event.repeat)
       walkInput.toggleLook = !walkInput.toggleLook;
     const key = movementKeys[event.code];
@@ -111,7 +121,10 @@
   }, true);
   window.addEventListener("blur", releaseInput);
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) releaseInput();
+    if (document.hidden) {
+      releaseInput();
+      for (const device of window.miniaudio?.devices ?? []) device?.webaudio?.suspend().catch(() => {});
+    }
   });
   window.addEventListener("error", function (e) { statusElement.textContent = "Error: " + e.message; });
 </script>

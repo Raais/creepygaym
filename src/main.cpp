@@ -1,5 +1,6 @@
 #include "landscape.h"
 #include "camera_pipeline.h"
+#include "environment_audio.h"
 
 #include <raylib.h>
 #include <raymath.h>
@@ -70,6 +71,8 @@ struct Options {
     bool checkFocus = false;
     bool checkMotion = false;
     bool checkCompression = false;
+    bool checkAudio = false;
+    bool audioSmoke = false;
     int motionReplay = 0; // yaw, pitch, roll, still
     bool reference = false;
     bool animateMassif = false;
@@ -88,6 +91,8 @@ struct HandheldPose {
 struct App {
     Options options;
     std::optional<CameraPipeline> cameraPipeline;
+    EnvironmentAudio audio;
+    AudioHabitat audioHabitat{};
     bool displayP3 = false;
     EnvironmentSettings startupSettings;
     int lookCycle = 0;
@@ -148,8 +153,8 @@ Options ParseOptions(int argc, char** argv) {
                    "--headroom, --point, --exposure EV\n",stderr);
         std::fprintf(stderr, "usage: cgame [--frames N] [--screenshot PATH.png] [--view spawn|shore|overview|trees|hillside|rear|valley|bank|farbank|floor|sun|solar|focus] [--check-movement] [--reduced-motion] [--uncapped (bounded)]\n");
 #if defined(CGAME_DEV_UI)
-        std::fputs("Developer options: --preset FILE.env, --check-inspector, --check-adaptation, --check-focus, --check-motion, --check-compression, --motion-replay yaw|pitch|roll|still (bounded), "
-                   "--inspector-view camera|optics|focus|motion|compression, --inspector-view massif|forest|sky (bounded), --capture-reference (bounded), --animate-massif\n",stderr);
+        std::fputs("Developer options: --preset FILE.env, --check-inspector, --check-adaptation, --check-focus, --check-motion, --check-compression, --check-audio, --audio-smoke (bounded), --motion-replay yaw|pitch|roll|still (bounded), "
+                   "--inspector-view camera|optics|focus|motion|compression|audio, --inspector-view massif|forest|sky (bounded), --capture-reference (bounded), --animate-massif\n",stderr);
 #endif
         std::exit(2);
     };
@@ -188,6 +193,10 @@ Options ParseOptions(int argc, char** argv) {
 #if defined(CGAME_DEV_UI)
         } else if (std::strcmp(argv[i], "--preset") == 0 && i+1 < argc) {
             options.preset = argv[++i];
+        } else if (std::strcmp(argv[i], "--audio-smoke") == 0) {
+            options.audioSmoke = true;
+        } else if (std::strcmp(argv[i], "--check-audio") == 0) {
+            options.checkAudio = true;
         } else if (std::strcmp(argv[i], "--check-compression") == 0) {
             options.checkCompression = true;
         } else if (std::strcmp(argv[i], "--check-motion") == 0) {
@@ -219,6 +228,7 @@ Options ParseOptions(int argc, char** argv) {
             else if (std::strcmp(category,"focus") == 0) options.inspectorView = 14;
             else if (std::strcmp(category,"motion") == 0) options.inspectorView = 15;
             else if (std::strcmp(category,"compression") == 0) options.inspectorView = 16;
+            else if (std::strcmp(category,"audio") == 0) options.inspectorView = 17;
             else usage();
 #endif
         } else if (std::strcmp(argv[i], "--view") == 0 && i + 1 < argc) {
@@ -246,7 +256,7 @@ Options ParseOptions(int argc, char** argv) {
 #endif
     if ((boundedView || options.uncapped) && options.frameLimit <= 0) usage();
 #if defined(CGAME_DEV_UI)
-    if ((options.reference || options.motionReplay || (options.inspectorView >= 0 && options.inspectorView != 10 && options.inspectorView != 12 && options.inspectorView != 14 && options.inspectorView != 15 && options.inspectorView != 16)) &&
+    if ((options.reference || options.motionReplay || options.audioSmoke || (options.inspectorView >= 0 && options.inspectorView != 10 && options.inspectorView != 12 && options.inspectorView != 14 && options.inspectorView != 15 && options.inspectorView != 16 && options.inspectorView != 17)) &&
         options.frameLimit <= 0) usage();
 #endif
     return options;
@@ -422,6 +432,68 @@ Player StartingPlayer(const Terrain& terrain, View view) {
     return player;
 }
 
+void MoveWithAudio(App& app,float side,float forward,Vector2 mouse,float dt,bool sprint) {
+    const Vector3 before = app.player.feet;
+    MovePlayer(app.terrain,app.player,side,forward,mouse,dt,sprint);
+    if (app.audio.AdvanceFootsteps(before,app.player.feet,dt,sprint)) {
+        const auto& foot = app.player.feet;
+        app.audio.PlayFootstep(sprint,app.landscape->SoundHabitat(app.terrain,foot.x,foot.z));
+    }
+}
+
+void UpdateAudio(App& app,float dt,bool audition) {
+    const auto& feet = app.flight ? app.flight->feet : app.player.feet;
+    if (app.captured || audition)
+        app.audioHabitat = app.landscape->SoundHabitat(app.terrain,feet.x,feet.z);
+    if (app.flight) app.audio.StopSteps();
+    app.audio.Update(dt,app.captured,audition,app.audioHabitat);
+}
+
+#if defined(CGAME_DEV_UI)
+bool CheckAudio(App& app) {
+    bool ok = true;
+    for (int rate : {20,30,60,0}) {
+        for (bool sprint : {false,true}) {
+            FootstepClock clock;
+            Player p = StartingPlayer(app.terrain,View::Spawn);
+            int count = 0;
+            float elapsed = 0;
+            for (int i=0;elapsed<3;++i) {
+                const float dt = std::min(3-elapsed,rate ? 1.0f/rate : (i%2 ? 0.041f : 0.023f));
+                const Vector3 before = p.feet;
+                MovePlayer(app.terrain,p,0,0,{},dt,sprint);
+                ok = ok && !clock.Advance(before,p.feet,dt,sprint);
+                const float metres = (sprint ? kSprintSpeed : kWalkSpeed)*dt;
+                count += clock.Advance({0,0,0},{0,0,metres},dt,sprint);
+                elapsed += dt;
+            }
+            const bool teleport = clock.Advance({}, {4,0,0},0.03f,sprint);
+            const bool stall = clock.Advance({}, {1,0,0},0.4f,sprint);
+            ok = ok && count==(sprint ? 8 : 5) && !teleport && !stall;
+            std::printf("AUDIO CHECK rate=%d sprint=%d steps=%d\n",rate,sprint,count);
+        }
+    }
+    FootstepClock clock;
+    Player p = StartingPlayer(app.terrain,View::Shore);
+    int steps = 0, shore = 0;
+    for (int i=0;i<480;++i) {
+        const auto before = p.feet;
+        MovePlayer(app.terrain,p,0,1,{},1.0f/30);
+        if (clock.Advance(before,p.feet,1.0f/30,false)) {
+            ++steps;
+            shore += app.landscape->SoundHabitat(app.terrain,p.feet.x,p.feet.z).shore;
+        }
+    }
+    const auto before = p.feet;
+    for (int i=0;i<45;++i) {
+        MovePlayer(app.terrain,p,0,1,{},1.0f/30);
+        ok = ok && !clock.Advance(before,p.feet,1.0f/30,false);
+    }
+    std::printf("AUDIO CHECK shore route steps=%d gritty=%d\n",steps,shore);
+    return ok && steps>0 && shore>0;
+}
+#endif
+
 #if !defined(CGAME_PUBLIC_BUILD)
 bool CheckMovement(const Terrain& terrain) {
     const Player spawn = StartingPlayer(terrain, View::Spawn);
@@ -502,6 +574,7 @@ bool RebuildEnvironment(App& app,const EnvironmentSettings& settings,bool preser
     app.cameraPipeline->ResetAdaptation();
     app.cameraPipeline->ResetShutter();
     app.handheld = {};
+    app.audio.StopSteps();
     app.lookCycle = 0;
     app.landscape->ClearForestFlicker();
     app.forestFlickerStep = -1;
@@ -556,6 +629,7 @@ void CycleLook(App& app) {
     app.cameraPipeline->ResetAdaptation();
     app.cameraPipeline->ResetShutter();
     app.handheld = {};
+    app.audio.StopSteps();
     app.landscape->ClearForestFlicker();
     app.forestFlickerStep = -1;
 #endif
@@ -723,7 +797,7 @@ bool CheckInspector(App& app) {
     if (!LoadEnvironment("presets/test-fixture.env",roundTrip,error) ||
         SerializeEnvironment(roundTrip) != SerializeEnvironment({PhotorealV1Shape(),PhotorealV5Look()})) return false;
     if (!LoadEnvironment("presets/test-fixture.env",roundTrip,error) ||
-        SerializeEnvironment(roundTrip) != serialized) return false;
+        SerializeEnvironment(roundTrip) != serialized || SerializeEnvironment(ActiveSettings(app)) != serialized) return false;
     if (!LoadEnvironment("presets/test-fixture.env",roundTrip,error) ||
         roundTrip.look.cameraSmearStrength != 0.28f || roundTrip.look.cameraLensDirt != 0.26f ||
         roundTrip.look.aeStrength != defaults.look.aeStrength) return false;
@@ -1063,6 +1137,8 @@ EM_JS(int, BrowserShaftPreview, (), {
 
 // raylib 6.2's web backend retains only the last locked mouse event. Read the
 // shell's accumulated displacement and live key state independently of drawing.
+EM_JS(float, BrowserAudioVolume, (), { return Module.audioVolume(); });
+
 EM_JS(int, ReadBrowserInput, (float* delta), {
     const input = Module.walkInput;
     HEAPF32[delta >> 2] = input.x;
@@ -1071,7 +1147,7 @@ EM_JS(int, ReadBrowserInput, (float* delta), {
     input.y = 0;
     const toggle = input.toggleLook;
     input.toggleLook = false;
-    return ((!document.hasFocus() || document.hidden) ? 512 : 0) | (Module.reducedMotion() ? 128 : 0) | (input.active() ? 16 | input.keys | (toggle ? 256 : 0) : 0);
+    return (Module.audioMuted() ? 1024 : 0) | ((!document.hasFocus() || document.hidden) ? 512 : 0) | (Module.reducedMotion() ? 128 : 0) | (input.active() ? 16 | input.keys | (toggle ? 256 : 0) : 0);
 });
 #else
 void UpdateNativeInput(App& app, float dt) {
@@ -1109,6 +1185,7 @@ void UpdateNativeInput(App& app, float dt) {
         app.discardNextMouseDelta = true;
         return;
     }
+    if (IsKeyPressed(KEY_M)) app.audio.muted = !app.audio.muted;
     if (app.captured && IsKeyPressed(KEY_G)) CycleLook(app);
     if (IsKeyPressed(KEY_F1)) app.showOverlay = !app.showOverlay;
     if (IsKeyPressed(KEY_F2)) {
@@ -1126,7 +1203,7 @@ void UpdateNativeInput(App& app, float dt) {
     const float forward = IsKeyDown(KEY_W) - IsKeyDown(KEY_S);
     if (!app.flight) {
         const bool sprint = IsKeyDown(KEY_LEFT_SHIFT) || IsKeyDown(KEY_RIGHT_SHIFT);
-        MovePlayer(app.terrain, app.player, side, forward, mouse, dt,sprint);
+        MoveWithAudio(app,side,forward,mouse,dt,sprint);
         return;
     }
     if (dt <= 0.0f || dt > kMaxInputInterval) return;
@@ -1234,7 +1311,7 @@ void DrawFrame(App& app, float dt, double frameStart) {
         }
         ui.cleanFrame = false;
     } else if (ui.open) {
-        ui.Draw(fovy,*app.cameraPipeline);
+        ui.Draw(fovy,*app.cameraPipeline,app.audio);
         DrawRightCornerText(TextFormat("%d FPS",GetFPS()),kCornerMargin,RAYWHITE);
         const int bottom = GetScreenHeight()-kCornerMargin-kCornerFontSize;
         constexpr double degrees = 180.0/std::numbers::pi;
@@ -1302,6 +1379,7 @@ bool RunBrowserFrame(double timestampMs, void* userData) {
     const int input = ReadBrowserInput(mouse);
     const bool captured = (input & 16) != 0;
     if (captured != app.captured) {
+        app.audio.StopSteps();
         app.cameraPipeline->ResetFocus();
         app.cameraPipeline->ResetShutter();
         app.handheld = {};
@@ -1313,8 +1391,12 @@ bool RunBrowserFrame(double timestampMs, void* userData) {
     if (app.captured) {
         const float side = ((input & 8) != 0) - ((input & 2) != 0);
         const float forward = ((input & 1) != 0) - ((input & 4) != 0);
-        MovePlayer(app.terrain,app.player,side,forward,{mouse[0],mouse[1]},inputInterval,(input & (32 | 64)) != 0);
+        MoveWithAudio(app,side,forward,{mouse[0],mouse[1]},inputInterval,(input & (32 | 64)) != 0);
     }
+
+    app.audio.master = BrowserAudioVolume();
+    app.audio.muted = (input & 1024) != 0;
+    UpdateAudio(app,float(inputInterval),false);
 
     constexpr double period = 1.0 / kTargetFps;
     // Allow small rAF jitter. Retain the deadline phase across ordinary refreshes
@@ -1487,24 +1569,29 @@ int main(int argc, char** argv) {
     }
 #endif
 #if defined(CGAME_DEV_UI)
-    if (app.options.checkInspector || app.options.checkAdaptation || app.options.checkFocus || app.options.checkMotion || app.options.checkCompression) {
+    if (app.options.checkInspector || app.options.checkAdaptation || app.options.checkFocus || app.options.checkMotion || app.options.checkCompression || app.options.checkAudio) {
         const bool adaptation = app.options.checkAdaptation;
-        const bool ok = app.options.checkCompression ? CameraPipeline::CheckCompression() :
+        const bool ok = app.options.checkAudio ? CheckAudio(app) :
+                        app.options.checkCompression ? CameraPipeline::CheckCompression() :
                         app.options.checkMotion ? CameraPipeline::CheckShutter() && CheckHandheld() :
                         app.options.checkFocus ? CameraPipeline::CheckFocusMotor() && CheckFocusScene(app) :
                         adaptation ? CheckAdaptation(app) : CheckInspector(app);
         app.cameraPipeline.reset();
         app.landscape.reset();
         CloseWindow();
-        std::printf("%s check %s\n",app.options.checkCompression ? "Compression" : app.options.checkMotion ? "Motion" : app.options.checkFocus ? "Focus" : adaptation ? "Adaptation" : "Inspector",ok ? "PASS" : "FAIL");
+        std::printf("%s check %s\n",app.options.checkAudio ? "Audio" : app.options.checkCompression ? "Compression" : app.options.checkMotion ? "Motion" : app.options.checkFocus ? "Focus" : adaptation ? "Adaptation" : "Inspector",ok ? "PASS" : "FAIL");
         return ok ? 0 : 1;
     }
 #endif
 
 #if defined(__EMSCRIPTEN__)
     // SetTargetFPS uses raylib's blocking wait. Let the browser drive rAF.
+    app.audio.Initialize();
     emscripten_request_animation_frame_loop(RunBrowserFrame, &app);
 #else
+#if defined(CGAME_DEV_UI)
+    if (app.options.audioSmoke) app.audio.Audition(0);
+#endif
     SetExitKey(KEY_NULL); // Esc releases the mouse. Close the window or use Cmd+Q to quit.
     if (!app.options.uncapped) SetTargetFPS(kTargetFps);
     double previousFrame = GetTime();
@@ -1516,6 +1603,17 @@ int main(int argc, char** argv) {
         UpdateInspector(app);
 #endif
         UpdateNativeInput(app, dt);
+        if (app.options.frameLimit == 0) {
+            if (app.captured) app.audio.Initialize();
+            bool audition = false;
+#if defined(CGAME_DEV_UI)
+            audition = app.inspector.open && IsWindowFocused();
+#endif
+            UpdateAudio(app,dt,audition);
+        }
+#if defined(CGAME_DEV_UI)
+        if (app.options.audioSmoke) UpdateAudio(app,1.0f/30,true);
+#endif
         DrawFrame(app, dt, now);
     }
     app.cameraPipeline.reset();

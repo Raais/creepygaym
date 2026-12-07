@@ -1,5 +1,6 @@
 #include "camera_pipeline.h"
 #include "landscape.h"
+#include "environment_audio.h"
 #include "imported_mountain.h"
 
 #include <raymath.h>
@@ -1114,9 +1115,11 @@ struct Landscape::SceneGeometry {
     Texture2D shadows{}, lakeHeight{};
     Vector3 plumePosition{};
     Vector3 massifCenter{};
+    std::vector<unsigned char> canopy;
+    EnvironmentShape habitatShape;
 
     SceneGeometry(const Terrain& terrain,const EnvironmentShape& shape,
-                  const ImportedHeights& hero,const ImportedHeights& rock) {
+                  const ImportedHeights& hero,const ImportedHeights& rock) : habitatShape(shape) {
         const Vector3 sun = SunDirection(shape);
         auto fit = importedMassif;
         const float width = fit.width*shape.mountainWidth/1.65f;
@@ -1161,7 +1164,7 @@ struct Landscape::SceneGeometry {
         water = BuildWater(shape);
         std::vector<TreeSite> sites;
         BuildForest(terrain,sites,trunks,treeCards,foliage,shape,sun);
-        const auto canopy = BuildCanopy(sites);
+        canopy = BuildCanopy(sites);
         std::vector<StoneSite> stones;
         rocks = BuildStones(terrain,shape,canopy,sun,stones);
         grass = BuildGrass(terrain,shape,canopy);
@@ -1349,6 +1352,24 @@ bool Landscape::RebuildGeometry(const Terrain& terrain,const EnvironmentSettings
     SetShaderValue(ground.shader,basinRadii,&radii,SHADER_UNIFORM_VEC2);
     SetLook(settings.look);
     return true;
+}
+
+AudioHabitat Landscape::SoundHabitat(const Terrain& terrain,float x,float z) const {
+    if (!geometry) return {};
+    const auto& canopy = geometry->canopy;
+    const float local = CanopyAt(canopy,x,z);
+    constexpr Vector2 directions[]{{1,0},{-1,0},{0,1},{0,-1},{0.707f,0.707f},
+                                   {-0.707f,0.707f},{0.707f,-0.707f},{-0.707f,-0.707f}};
+    float cover = 0;
+    for (float radius : {4.0f,8.0f,12.0f})
+        for (Vector2 d : directions)
+            cover += CanopyAt(canopy,x+d.x*radius,z+d.y*radius);
+    const auto& shape = geometry->habitatShape;
+    bool shore = false;
+    if (BasinRadius(x,z,shape)<1.26f && terrain.Height(x,z)<1.6f)
+        for (Vector2 d : directions)
+            if (terrain.Height(x+d.x*2.7f,z+d.y*2.7f)<0) shore = true;
+    return {Smooth(0.018f,0.31f,cover/24+0.13f*local),local>0.17f || cover/24>0.21f,shore};
 }
 
 void Landscape::SetLook(const EnvironmentLook& settings) {
