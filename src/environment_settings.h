@@ -17,6 +17,8 @@ struct CameraLook {
     float cameraFocusSettle = 0.7f, cameraFocusHunt = 0.2f;
     float cameraHandheld = 0, cameraWalkSway = 0, cameraHandheldRoll = 0;
     float cameraMotionBlur = 0, cameraShutterMs = 16.7f, cameraMotionSpan = 4;
+    float cameraCodecStrength = 0, cameraCodecChroma = 0, cameraCodecBlocks = 0;
+    float cameraCodecRinging = 0, cameraCodecQuantize = 0;
     int cameraMode = 2;
     int cameraResolution = 0;
     int cameraHeadroom = 1;
@@ -246,9 +248,20 @@ inline EnvironmentLook PhotorealV5Look() {
     return value;
 }
 
+inline EnvironmentLook PhotorealV6Look() {
+    EnvironmentLook value = PhotorealV5Look();
+    value.cameraLensDirt = 0.0348074771f;
+    value.cameraCodecStrength = 1.0f;
+    value.cameraCodecChroma = 1.0f;
+    value.cameraCodecBlocks = 0.520321786f;
+    value.cameraCodecRinging = 1.0f;
+    value.cameraCodecQuantize = 0.498465389f;
+    return value;
+}
+
 struct EnvironmentSettings {
     EnvironmentShape shape = PhotorealV1Shape();
-    EnvironmentLook look = PhotorealV5Look();
+    EnvironmentLook look = PhotorealV6Look();
 };
 
 inline EnvironmentSettings StylizedV1() {

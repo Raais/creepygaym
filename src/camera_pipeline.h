@@ -35,8 +35,11 @@ public:
 
     void DrawWorld(Landscape& landscape, Camera3D camera, const CameraSettings& settings, const EnvironmentLook& look,
                    bool displayP3, int frame, float dt = 0, bool suppressAdaptation = false,
-                   bool allowShutter = false, float shutterDt = 0);
+                   bool allowShutter = false, float shutterDt = 0, bool suppressCodec = false);
     void Present() const;
+    const char* CodecStatus() const { return codecStatus; }
+    int CodecWidth() const { return codecActive ? finished.texture.width : 0; }
+    int CodecHeight() const { return codecActive ? finished.texture.height : 0; }
     void ResetShutter() { previousValid = false; }
     bool ShutterActive() const { return shutterScale > 0; }
     Vector3 ShutterPreviousForward() const { return shutterPreviousForward; }
@@ -50,6 +53,7 @@ public:
     static bool CheckAdaptationMeter();
     static bool CheckFocusMotor();
     static bool CheckShutter();
+    static bool CheckCompression();
     Vector2 ReadFocus() const;
 #endif
     void RequestLutReload() { reloadLut = true; }
@@ -62,6 +66,15 @@ public:
     int SceneHeight() const { return active ? scene.texture.height : 0; }
 
 private:
+    void DrawComposite(float width,float height) const;
+    bool PrepareCodec(int width,int height);
+    void DrawCodec(Texture2D source,float width,float height) const;
+    RenderTexture2D finished{};
+    Shader codec{};
+    int codecParams = -1, codecGrid = -1, codecMaster = -1;
+    int codecWidthAttempted = 0, codecHeightAttempted = 0;
+    bool codecAttempted = false, codecActive = false;
+    const char* codecStatus = "off";
     void UpdateAdaptation(const EnvironmentLook& look, Vector3 sun, float dt, bool exposurePass = true, bool focusPass = false);
     RenderTexture2D history[2]{};
     Shader meter{};

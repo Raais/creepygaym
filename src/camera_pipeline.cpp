@@ -528,9 +528,93 @@ void main() {
 }
 )";
 
+constexpr char codecFragment[] = R"(
+in vec2 fragTexCoord;
+out vec4 pixel;
+uniform sampler2D texture0;
+uniform vec2 sensor;
+uniform vec4 losses;
+uniform float master;
+const vec3 lumaCoeffs = vec3(0.299,0.587,0.114);
+
+vec3 fromSensor(ivec2 cell) {
+    // Codec cells count from the top. OpenGL framebuffer texels count from the bottom.
+    vec2 topUV = (vec2(clamp(cell,ivec2(0),ivec2(sensor)-1))+0.5)/sensor;
+    ivec2 size = textureSize(texture0,0);
+    ivec2 texel = ivec2(vec2(topUV.x,1.0-topUV.y)*vec2(size));
+    return texelFetch(texture0,clamp(texel,ivec2(0),size-1),0).rgb;
+}
+float sensorLuma(ivec2 cell) {
+    return dot(fromSensor(cell),lumaCoeffs);
+}
+vec2 chroma(vec3 encoded,float y) {
+    return (encoded.br-y)/vec2(1.772,1.402);
+}
+vec3 reconstruct(float y,vec2 colors) {
+    float b = y+1.772*colors.x;
+    float r = y+1.402*colors.y;
+    float g = (y-0.299*r-0.114*b)/0.587;
+    return clamp(vec3(r,g,b),0.0,1.0);
+}
+void main() {
+    ivec2 size = textureSize(texture0,0);
+    vec3 source = texelFetch(texture0,clamp(ivec2(fragTexCoord*vec2(size)),ivec2(0),size-1),0).rgb;
+    ivec2 cell = clamp(ivec2(vec2(fragTexCoord.x,1.0-fragTexCoord.y)*sensor),ivec2(0),ivec2(sensor)-1);
+    float y = dot(source,lumaCoeffs);
+    vec2 colors = chroma(source,y);
+    float adjusted = y;
+    if (losses.x > 0.0) {
+        ivec2 group = (cell/2)*2;
+        vec3 average = 0.25*(fromSensor(group)+fromSensor(group+ivec2(1,0))+
+                            fromSensor(group+ivec2(0,1))+fromSensor(group+ivec2(1,1)));
+        colors = mix(colors,chroma(average,dot(average,lumaCoeffs)),losses.x);
+    }
+    if (losses.y > 0.0) {
+        ivec2 block = (cell/8)*8;
+        float meanY = 0.25*(sensorLuma(block+ivec2(2,2))+sensorLuma(block+ivec2(6,2))+
+                            sensorLuma(block+ivec2(2,6))+sensorLuma(block+ivec2(6,6)));
+        float stepY = (1.0+15.0*losses.y)/255.0;
+        adjusted += losses.y*(round((meanY-0.5)/stepY)*stepY-(meanY-0.5));
+    }
+    if (losses.z > 0.0) {
+        float left = sensorLuma(cell-ivec2(1,0)), right = sensorLuma(cell+ivec2(1,0));
+        float up = sensorLuma(cell-ivec2(0,1)), down = sensorLuma(cell+ivec2(0,1));
+        bool horizontal = abs(right-left) >= abs(down-up);
+        float contrast = max(abs(right-left),abs(down-up));
+        if (contrast > 0.045) {
+            ivec2 axis = horizontal ? ivec2(2,0) : ivec2(0,2);
+            float inner = 0.5*(horizontal ? left+right : up+down);
+            float outer = 0.5*(sensorLuma(cell-axis)+sensorLuma(cell+axis));
+            float ripple = (y-inner)-0.72*(y-outer);
+            adjusted += losses.z*smoothstep(0.045,0.30,contrast)*clamp(ripple,-0.055,0.055);
+        }
+    }
+    if (losses.w > 0.0) {
+        float stepY = (1.0+7.0*losses.w)/255.0;
+        adjusted = mix(adjusted,round(adjusted/stepY)*stepY,losses.w);
+    }
+    pixel = vec4(mix(source,reconstruct(adjusted,colors),master),1.0);
+}
+)";
+
+RenderTexture2D LoadFinishedImage(int width,int height) {
+    RenderTexture2D target{};
+    target.id = rlLoadFramebuffer();
+    if (!target.id) return {};
+    target.texture = {rlLoadTexture(nullptr,width,height,PIXELFORMAT_UNCOMPRESSED_R8G8B8A8,1),
+                      width,height,1,PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+    if (target.texture.id)
+        rlFramebufferAttach(target.id,target.texture.id,RL_ATTACHMENT_COLOR_CHANNEL0,RL_ATTACHMENT_TEXTURE2D,0);
+    if (target.texture.id && rlFramebufferComplete(target.id)) return target;
+    UnloadRenderTexture(target);
+    return {};
+}
+
 } // namespace
 
 CameraPipeline::~CameraPipeline() {
+    if (finished.id) UnloadRenderTexture(finished);
+    if (codec.id && codec.id != rlGetShaderIdDefault()) UnloadShader(codec);
     for (auto& target : history) if (target.id) UnloadRenderTexture(target);
     if (meter.id && meter.id != rlGetShaderIdDefault()) UnloadShader(meter);
     if (scene.id) UnloadRenderTexture(scene);
@@ -620,6 +704,94 @@ Vector2 CameraPipeline::ReadAdaptation() const {
 Vector2 CameraPipeline::ReadFocus() const {
     const Vector4 state = ReadCameraHistory();
     return {state.z,state.w};
+}
+
+bool CameraPipeline::CheckCompression() {
+    CameraPipeline pipeline;
+    constexpr int w = 19, h = 13;
+    if (!pipeline.PrepareCodec(w,h)) return false;
+    const RenderTexture2D output = LoadFinishedImage(w,h);
+    if (!output.id) return false;
+    const auto run = [&](Vector4 losses,Vector2 grid) {
+        constexpr float master = 1;
+        SetShaderValue(pipeline.codec,pipeline.codecGrid,&grid,SHADER_UNIFORM_VEC2);
+        SetShaderValue(pipeline.codec,pipeline.codecParams,&losses,SHADER_UNIFORM_VEC4);
+        SetShaderValue(pipeline.codec,pipeline.codecMaster,&master,SHADER_UNIFORM_FLOAT);
+        BeginTextureMode(output);
+        pipeline.DrawCodec(pipeline.finished.texture,w,h);
+        EndTextureMode();
+        Image image = LoadImageFromTexture(output.texture);
+        if (IsImageValid(image)) ImageFlipVertical(&image);
+        return image;
+    };
+    const auto close = [](Color a,Color b) {
+        return std::abs(a.r-b.r)<=1 && std::abs(a.g-b.g)<=1 && std::abs(a.b-b.b)<=1;
+    };
+    const Color grey{117,117,117,255};
+    BeginTextureMode(pipeline.finished);
+    ClearBackground(grey);
+    EndTextureMode();
+    Image image = run({1,1,1,0},{19,13});
+    bool ok = IsImageValid(image);
+    if (ok) {
+        const Color flat = GetImageColor(image,0,0);
+        for (int y=0;y<h;++y) for (int x=0;x<w;++x)
+            ok = ok && close(GetImageColor(image,x,y),flat);
+        UnloadImage(image);
+    }
+
+    BeginTextureMode(pipeline.finished);
+    ClearBackground(grey);
+    for (int x=0;x<w;++x) {
+        const auto g = static_cast<unsigned char>(30+x*9);
+        DrawRectangle(x,1,1,h-2,{g,g,g,255});
+    }
+    DrawPixel(0,0,RED);
+    DrawPixel(w-1,h-1,BLUE);
+    EndTextureMode();
+    image = run({1,0,0,0},{19,13});
+    ok = ok && IsImageValid(image);
+    if (IsImageValid(image)) {
+        for (int x=2;x<w-2;++x) {
+            const auto g = static_cast<unsigned char>(30+x*9);
+            ok = ok && close(GetImageColor(image,x,5),{g,g,g,255});
+        }
+        const Color top = GetImageColor(image,0,0);
+        const Color bottom = GetImageColor(image,w-1,h-1);
+        ok = ok && top.r>top.b && bottom.b>bottom.r;
+        UnloadImage(image);
+    }
+
+    BeginTextureMode(pipeline.finished);
+    ClearBackground({48,48,48,255});
+    DrawRectangle(9,0,w-9,h,{205,205,205,255});
+    EndTextureMode();
+    image = run({0,0,1,0},{19,13});
+    ok = ok && IsImageValid(image);
+    if (IsImageValid(image)) {
+        const int darkEdge = GetImageColor(image,8,5).r;
+        const int brightEdge = GetImageColor(image,9,5).r;
+        ok = ok && darkEdge<48 && darkEdge>=34 && brightEdge>205 && brightEdge<=219 &&
+             GetImageColor(image,2,5).r==48 && GetImageColor(image,17,5).r==205;
+        std::printf("COMPRESSION step edge %d / %d (source 48 / 205)\n",darkEdge,brightEdge);
+        UnloadImage(image);
+    }
+
+    BeginTextureMode(pipeline.finished);
+    ClearBackground({190,60,25,255});
+    DrawRectangle(9,0,w-9,h,{30,125,110,255});
+    EndTextureMode();
+    image = run({1,0,0,0},{19,13});
+    ok = ok && IsImageValid(image);
+    if (IsImageValid(image)) {
+        const Color edge = GetImageColor(image,8,5);
+        ok = ok && edge.r<180 && edge.b>35;
+        const float y = 0.299f*edge.r+0.587f*edge.g+0.114f*edge.b;
+        ok = ok && std::abs(y-(0.299f*190+0.587f*60+0.114f*25))<1.5f;
+        UnloadImage(image);
+    }
+    UnloadRenderTexture(output);
+    return ok;
 }
 
 bool CameraPipeline::CheckShutter() {
@@ -798,7 +970,7 @@ Shader CameraPipeline::LoadComposite(int* locations,bool shutter) {
 }
 
 void CameraPipeline::DrawWorld(Landscape& landscape, Camera3D camera,
-                               const CameraSettings& settings, const EnvironmentLook& look, bool displayP3, int frame, float dt, bool suppressAdaptation, bool allowShutter, float shutterDt) {
+                               const CameraSettings& settings, const EnvironmentLook& look, bool displayP3, int frame, float dt, bool suppressAdaptation, bool allowShutter, float shutterDt, bool suppressCodec) {
     shutterScale = 0;
     shutterPreviousInterval = 0;
     shutterPreviousForward = shutterPreviousUp = {};
@@ -1023,13 +1195,66 @@ void CameraPipeline::DrawWorld(Landscape& landscape, Camera3D camera,
     focusStatus = !wantFocus ? "off" : suppressAdaptation ? "suppressed" :
                   !effectiveDepth || !active ? "depth unavailable" :
                   !focusBlur ? "motor unavailable" : autoFocus ? "auto" : "manual";
+    codecActive = false;
+    const Vector4 losses{look.cameraCodecChroma,look.cameraCodecBlocks,look.cameraCodecRinging,look.cameraCodecQuantize};
+    const bool enabled = look.cameraCodecStrength > 0 && (losses.x > 0 || losses.y > 0 || losses.z > 0 || losses.w > 0);
+    codecStatus = !enabled ? "off" : "bypassed";
+    if (enabled && active && effects && !settings.clipping && !suppressCodec) {
+        const int width = GetRenderWidth(), height = GetRenderHeight();
+        codecActive = PrepareCodec(width,height);
+        codecStatus = codecActive ? "active" : "unavailable";
+        if (codecActive) {
+            const Vector2 sensor{float(scene.texture.width),float(scene.texture.height)};
+            SetShaderValue(codec,codecGrid,&sensor,SHADER_UNIFORM_VEC2);
+            SetShaderValue(codec,codecParams,&losses,SHADER_UNIFORM_VEC4);
+            SetShaderValue(codec,codecMaster,&look.cameraCodecStrength,SHADER_UNIFORM_FLOAT);
+            BeginTextureMode(finished);
+            DrawComposite(float(width),float(height));
+            EndTextureMode();
+        }
+    }
     BeginDrawing();
     ClearBackground({176,212,235,255});
     if (!active) landscape.Draw(camera);
 }
 
+bool CameraPipeline::PrepareCodec(int width,int height) {
+    if (!codecAttempted) {
+        codecAttempted = true;
+        codec = LoadShaderFromMemory(nullptr,(std::string(version)+codecFragment).c_str());
+        if (codec.id != rlGetShaderIdDefault()) {
+            codecParams = GetShaderLocation(codec,"losses");
+            codecGrid = GetShaderLocation(codec,"sensor");
+            codecMaster = GetShaderLocation(codec,"master");
+        }
+    }
+    if (!codec.id || codec.id == rlGetShaderIdDefault()) return false;
+    if (width != codecWidthAttempted || height != codecHeightAttempted) {
+        codecWidthAttempted = width;
+        codecHeightAttempted = height;
+        if (finished.id) UnloadRenderTexture(finished);
+        finished = LoadFinishedImage(width,height);
+        if (!finished.id) TraceLog(LOG_WARNING,"CAMERA: compression target unavailable");
+        else TraceLog(LOG_INFO,"CAMERA: compression raster %dx%d",width,height);
+    }
+    return finished.id != 0;
+}
+
+void CameraPipeline::DrawCodec(Texture2D source,float width,float height) const {
+    BeginShaderMode(codec);
+    DrawTexturePro(source,{0,0,float(source.width),-float(source.height)},
+                   {0,0,width,height},{},0,WHITE);
+    EndShaderMode();
+}
+
 void CameraPipeline::Present() const {
     if (!active) return;
+    const float width = float(GetScreenWidth()), height = float(GetScreenHeight());
+    if (codecActive) DrawCodec(finished.texture,width,height);
+    else DrawComposite(width,height);
+}
+
+void CameraPipeline::DrawComposite(float width,float height) const {
     BeginShaderMode(composite);
     if (lut.id) SetShaderValueTexture(composite,uniforms[8],lut);
     if (shaftsVisible) SetShaderValueTexture(composite,uniforms[11],shafts.texture);
@@ -1037,7 +1262,7 @@ void CameraPipeline::Present() const {
     if (opticalSunFade > 0 || focusBlur) SetShaderValueTexture(composite,uniforms[16],scene.depth);
     DrawTexturePro(scene.texture,
                    {0,0,float(scene.texture.width),-float(scene.texture.height)},
-                   {0,0,float(GetScreenWidth()),float(GetScreenHeight())},{},0,WHITE);
+                   {0,0,width,height},{},0,WHITE);
     EndShaderMode();
 }
 

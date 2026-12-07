@@ -69,6 +69,7 @@ struct Options {
     bool checkAdaptation = false;
     bool checkFocus = false;
     bool checkMotion = false;
+    bool checkCompression = false;
     int motionReplay = 0; // yaw, pitch, roll, still
     bool reference = false;
     bool animateMassif = false;
@@ -147,8 +148,8 @@ Options ParseOptions(int argc, char** argv) {
                    "--headroom, --point, --exposure EV\n",stderr);
         std::fprintf(stderr, "usage: cgame [--frames N] [--screenshot PATH.png] [--view spawn|shore|overview|trees|hillside|rear|valley|bank|farbank|floor|sun|solar|focus] [--check-movement] [--reduced-motion] [--uncapped (bounded)]\n");
 #if defined(CGAME_DEV_UI)
-        std::fputs("Developer options: --preset FILE.env, --check-inspector, --check-adaptation, --check-focus, --check-motion, --motion-replay yaw|pitch|roll|still (bounded), "
-                   "--inspector-view camera|optics|focus|motion, --inspector-view massif|forest|sky (bounded), --capture-reference (bounded), --animate-massif\n",stderr);
+        std::fputs("Developer options: --preset FILE.env, --check-inspector, --check-adaptation, --check-focus, --check-motion, --check-compression, --motion-replay yaw|pitch|roll|still (bounded), "
+                   "--inspector-view camera|optics|focus|motion|compression, --inspector-view massif|forest|sky (bounded), --capture-reference (bounded), --animate-massif\n",stderr);
 #endif
         std::exit(2);
     };
@@ -187,6 +188,8 @@ Options ParseOptions(int argc, char** argv) {
 #if defined(CGAME_DEV_UI)
         } else if (std::strcmp(argv[i], "--preset") == 0 && i+1 < argc) {
             options.preset = argv[++i];
+        } else if (std::strcmp(argv[i], "--check-compression") == 0) {
+            options.checkCompression = true;
         } else if (std::strcmp(argv[i], "--check-motion") == 0) {
             options.checkMotion = true;
         } else if (std::strcmp(argv[i], "--motion-replay") == 0 && i+1 < argc) {
@@ -215,6 +218,7 @@ Options ParseOptions(int argc, char** argv) {
             else if (std::strcmp(category,"optics") == 0) options.inspectorView = 12;
             else if (std::strcmp(category,"focus") == 0) options.inspectorView = 14;
             else if (std::strcmp(category,"motion") == 0) options.inspectorView = 15;
+            else if (std::strcmp(category,"compression") == 0) options.inspectorView = 16;
             else usage();
 #endif
         } else if (std::strcmp(argv[i], "--view") == 0 && i + 1 < argc) {
@@ -242,7 +246,7 @@ Options ParseOptions(int argc, char** argv) {
 #endif
     if ((boundedView || options.uncapped) && options.frameLimit <= 0) usage();
 #if defined(CGAME_DEV_UI)
-    if ((options.reference || options.motionReplay || (options.inspectorView >= 0 && options.inspectorView != 10 && options.inspectorView != 12 && options.inspectorView != 14 && options.inspectorView != 15)) &&
+    if ((options.reference || options.motionReplay || (options.inspectorView >= 0 && options.inspectorView != 10 && options.inspectorView != 12 && options.inspectorView != 14 && options.inspectorView != 15 && options.inspectorView != 16)) &&
         options.frameLimit <= 0) usage();
 #endif
     return options;
@@ -717,6 +721,8 @@ bool CheckInspector(App& app) {
     if (!LoadEnvironment("presets/test-fixture.env",roundTrip,error) ||
         SerializeEnvironment(roundTrip) != SerializeEnvironment({PhotorealV1Shape(),PhotorealV4Look()})) return false;
     if (!LoadEnvironment("presets/test-fixture.env",roundTrip,error) ||
+        SerializeEnvironment(roundTrip) != SerializeEnvironment({PhotorealV1Shape(),PhotorealV5Look()})) return false;
+    if (!LoadEnvironment("presets/test-fixture.env",roundTrip,error) ||
         SerializeEnvironment(roundTrip) != serialized) return false;
     if (!LoadEnvironment("presets/test-fixture.env",roundTrip,error) ||
         roundTrip.look.cameraSmearStrength != 0.28f || roundTrip.look.cameraLensDirt != 0.26f ||
@@ -732,6 +738,19 @@ bool CheckInspector(App& app) {
         roundTrip.look.cameraMotionBlur != 1 || roundTrip.look.cameraHandheldRoll != 0.5f ||
         roundTrip.look.cameraFocusHunt != defaults.look.cameraFocusHunt) return false;
     const auto motion = SerializeEnvironment(roundTrip);
+    if (!LoadEnvironment("presets/test-fixture.env",roundTrip,error) ||
+        roundTrip.look.cameraCodecStrength != 1 || roundTrip.look.cameraCodecChroma != 0.9f ||
+        roundTrip.look.cameraHandheld != defaults.look.cameraHandheld) return false;
+    const auto compression = SerializeEnvironment(roundTrip);
+    if (!ParseEnvironment(compression,roundTrip,error) || SerializeEnvironment(roundTrip) != compression ||
+        ParseEnvironment(compression.substr(0,compression.find("cameraCodecQuantize=")),roundTrip,error) ||
+        ParseEnvironment(compression+"cameraCodecStrength=0\n",roundTrip,error)) return false;
+    auto invalidCodec = roundTrip;
+    invalidCodec.look.cameraCodecChroma = std::numeric_limits<float>::infinity();
+    if (ValidateEnvironment(invalidCodec,error)) return false;
+    invalidCodec.look.cameraCodecChroma = 1.01f;
+    if (ValidateEnvironment(invalidCodec,error)) return false;
+    if (!ParseEnvironment(motion,roundTrip,error)) return false;
     auto invalidMotion = roundTrip;
     invalidMotion.look.cameraMotionSpan = 13;
     if (ValidateEnvironment(invalidMotion,error)) return false;
@@ -757,7 +776,7 @@ bool CheckInspector(App& app) {
     if (SerializeEnvironment(app.inspector.applied) != serialized) return false;
     if (!ParseEnvironment(serialized,roundTrip,error) || SerializeEnvironment(roundTrip) != serialized) return false;
     if (ParseEnvironment(serialized+"relief=1\n",roundTrip,error) ||
-        ParseEnvironment("cgame-environment 13\n",roundTrip,error) ||
+        ParseEnvironment("cgame-environment 14\n",roundTrip,error) ||
         ParseEnvironment("cgame-environment 1\nrelief=1\n",roundTrip,error)) return false;
     auto unsafeLut = defaults;
     unsafeLut.look.cameraLut = "../invalid.cube";
@@ -1016,6 +1035,11 @@ EM_JS(int, BrowserMotionTrial, (), {
     return value === "1" ? 1 : value === "2" ? 2 : 0;
 });
 
+EM_JS(int, BrowserCompressionTrial, (), {
+    const value = new URLSearchParams(location.search).get("compression");
+    return value === "0" ? 0 : value === "1" ? 1 : value === "2" ? 2 : -1;
+});
+
 EM_JS(int, BrowserFocusTrial, (), {
     const value = new URLSearchParams(location.search).get("focus");
     return value === "0" ? 0 : value === "1" ? 1 : value === "2" ? 2 : value === "only" ? 3 : -1;
@@ -1191,7 +1215,7 @@ void DrawFrame(App& app, float dt, double frameStart) {
     const float motionDt = replay ? 1.0f/30 : dt;
     camera = HandheldCamera(camera,look,app.handheld,view.feet,motionDt,motionAllowed);
     app.cameraPipeline->DrawWorld(*app.landscape,camera,cameraSettings,look,app.displayP3,phase,
-                                  app.options.frameLimit > 0 ? 1.0f/30 : dt,suppressAdaptation,motionAllowed,motionDt);
+                                  app.options.frameLimit > 0 ? 1.0f/30 : dt,suppressAdaptation,motionAllowed,motionDt,app.options.reducedMotion);
     app.cameraPipeline->Present();
     bool reference = false;
 #if defined(CGAME_DEV_UI)
@@ -1420,6 +1444,20 @@ int main(int argc, char** argv) {
         settings.look.cameraWalkSway = motionTrial == 1 ? 0.9f : 0.0f;
         settings.look.cameraHandheldRoll = motionTrial == 1 ? 0.5f : 0.0f;
     }
+    const int compressionTrial = BrowserCompressionTrial();
+    if (compressionTrial >= 0) {
+        if (app.options.view == View::Spawn) app.options.view = View::Shore;
+        if (compressionTrial > 0) {
+            const bool strong = compressionTrial == 1;
+            settings.look.cameraCodecStrength = strong ? 1.0f : 0.25f;
+            settings.look.cameraCodecChroma = strong ? 0.9f : 0.45f;
+            settings.look.cameraCodecBlocks = strong ? 0.65f : 0.2f;
+            settings.look.cameraCodecRinging = strong ? 0.45f : 0.12f;
+            settings.look.cameraCodecQuantize = strong ? 0.45f : 0.1f;
+        } else {
+            settings.look.cameraCodecStrength = 0;
+        }
+    }
     const int shaftPreview = BrowserShaftPreview();
     if (shaftPreview >= 0) {
         settings.look.cameraShafts = shaftPreview == 1 ? 0.22f : 0;
@@ -1449,15 +1487,16 @@ int main(int argc, char** argv) {
     }
 #endif
 #if defined(CGAME_DEV_UI)
-    if (app.options.checkInspector || app.options.checkAdaptation || app.options.checkFocus || app.options.checkMotion) {
+    if (app.options.checkInspector || app.options.checkAdaptation || app.options.checkFocus || app.options.checkMotion || app.options.checkCompression) {
         const bool adaptation = app.options.checkAdaptation;
-        const bool ok = app.options.checkMotion ? CameraPipeline::CheckShutter() && CheckHandheld() :
+        const bool ok = app.options.checkCompression ? CameraPipeline::CheckCompression() :
+                        app.options.checkMotion ? CameraPipeline::CheckShutter() && CheckHandheld() :
                         app.options.checkFocus ? CameraPipeline::CheckFocusMotor() && CheckFocusScene(app) :
                         adaptation ? CheckAdaptation(app) : CheckInspector(app);
         app.cameraPipeline.reset();
         app.landscape.reset();
         CloseWindow();
-        std::printf("%s check %s\n",app.options.checkMotion ? "Motion" : app.options.checkFocus ? "Focus" : adaptation ? "Adaptation" : "Inspector",ok ? "PASS" : "FAIL");
+        std::printf("%s check %s\n",app.options.checkCompression ? "Compression" : app.options.checkMotion ? "Motion" : app.options.checkFocus ? "Focus" : adaptation ? "Adaptation" : "Inspector",ok ? "PASS" : "FAIL");
         return ok ? 0 : 1;
     }
 #endif
