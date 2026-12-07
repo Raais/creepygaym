@@ -10,6 +10,13 @@ struct CameraLook {
     float aeDarkenLimit = 0.9f, aeBrightenLimit = 0.65f;
     float aeDarkenTime = 0.55f, aeBrightenTime = 0.85f;
     float sunRecovery = 0, sunAttackTime = 0.18f, sunReleaseTime = 0.7f;
+    float cameraSmearStrength = 0, cameraSmearWidth = 1.5f, cameraSmearLength = 0.7f;
+    float cameraLensDirt = 0;
+    int cameraFocusMode = 0; // Off, manual, auto
+    float cameraDefocus = 0, cameraFocusRadius = 4, cameraFocusInverse = 0;
+    float cameraFocusSettle = 0.7f, cameraFocusHunt = 0.2f;
+    float cameraHandheld = 0, cameraWalkSway = 0, cameraHandheldRoll = 0;
+    float cameraMotionBlur = 0, cameraShutterMs = 16.7f, cameraMotionSpan = 4;
     int cameraMode = 2;
     int cameraResolution = 0;
     int cameraHeadroom = 1;
@@ -212,9 +219,36 @@ inline EnvironmentLook Photoreal2Look() {
     return value;
 }
 
+inline EnvironmentLook PhotorealV4Look() {
+    EnvironmentLook value = Photoreal2Look();
+    value.cameraSmearStrength = 0.22928293f;
+    value.cameraSmearWidth = 2.58705378f;
+    value.cameraSmearLength = 0.506640613f;
+    value.cameraLensDirt = 0.0078357514f;
+    value.cameraFocusMode = 2;
+    value.cameraDefocus = 0.691127241f;
+    value.cameraFocusRadius = 1.0f;
+    value.cameraFocusInverse = 0.0f;
+    value.cameraFocusSettle = 1.48060822f;
+    value.cameraFocusHunt = 0.48679316f;
+    return value;
+}
+
+inline EnvironmentLook PhotorealV5Look() {
+    EnvironmentLook value = PhotorealV4Look();
+    value.cameraLensDirt = 0.0320870541f;
+    value.cameraHandheld = 0.195242763f;
+    value.cameraWalkSway = 1.93656993f;
+    value.cameraHandheldRoll = 0.115931928f;
+    value.cameraMotionBlur = 0.187779024f;
+    value.cameraShutterMs = 46.0439453f;
+    value.cameraMotionSpan = 5.23191071f;
+    return value;
+}
+
 struct EnvironmentSettings {
     EnvironmentShape shape = PhotorealV1Shape();
-    EnvironmentLook look = Photoreal2Look();
+    EnvironmentLook look = PhotorealV5Look();
 };
 
 inline EnvironmentSettings StylizedV1() {

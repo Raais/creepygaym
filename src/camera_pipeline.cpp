@@ -58,6 +58,23 @@ constexpr auto version = "#version 300 es\nprecision highp float;\nprecision hig
 constexpr auto version = "#version 330\n";
 #endif
 
+struct Basis { Vector3 right, up, forward; };
+
+Basis CameraBasis(Camera3D camera) {
+    const Vector3 forward = Vector3Normalize(Vector3Subtract(camera.target,camera.position));
+    const Vector3 right = Vector3Normalize(Vector3CrossProduct(forward,camera.up));
+    return {right,Vector3CrossProduct(right,forward),forward};
+}
+
+Vector3 InBasis(Vector3 axis, Basis basis) {
+    return {Vector3DotProduct(axis,basis.right),Vector3DotProduct(axis,basis.up),
+            Vector3DotProduct(axis,basis.forward)};
+}
+
+bool SameDirection(Vector3 a,Vector3 b) {
+    return Vector3LengthSqr(Vector3Subtract(a,b)) < 1e-12f;
+}
+
 constexpr char scatterFragment[] = R"(
 in vec2 fragTexCoord;
 out vec4 pixel;
@@ -84,6 +101,18 @@ void main() {
 }
 )";
 
+// Inverse view-axis depth is affine in the standard perspective depth value.
+constexpr char focusCommon[] = R"(
+const float focusMax = 1.0/0.6;
+const float focusSpeedMax = 32.0;
+float inverseDepth(float depth, vec2 inverseClip) {
+    return depth < 1.0 ? min(focusMax,mix(inverseClip.x,inverseClip.y,depth)) : 0.0;
+}
+float unpackFocus(vec2 bytes) {
+    return dot(floor(bytes*255.0+0.5),vec2(256,1));
+}
+)";
+
 constexpr char meterFragment[] = R"(
 out vec4 pixel;
 uniform highp sampler2D texture0;
@@ -93,6 +122,9 @@ uniform vec4 limits; // strength, reference, maximum darken, maximum brighten
 uniform vec4 timeConstants;
 uniform vec4 sun; // UV, angle envelope, depth available
 uniform vec2 clockState; // dt, history valid
+uniform vec2 inverseClip;
+uniform vec4 focusMotor; // dt, history valid, settle, hunt
+uniform int meterEnabled;
 
 vec3 linearSample(vec3 v) {
     v = max(v,0.0);
@@ -108,7 +140,57 @@ float approach(float current,float target,float tau) {
     float value = mix(current,target,1.0-exp(-clockState.x/tau));
     return clockState.x > 0.0 && abs(value-target)<0.004 ? target : value;
 }
+vec4 stepFocus() {
+    if (focusMotor.z <= 0.0 || focusMotor.y == 0.0)
+        return vec4(0.0,0.0,128.0/255.0,0.0);
+    ivec2 size = textureSize(sunDepth,0);
+    ivec2 spacing = ivec2(max(1,size.x/40));
+    float depths[9];
+    for (int i=0;i<9;++i) {
+        ivec2 p = clamp(size/2+(ivec2(i%3,i/3)-1)*spacing,ivec2(0),size-1);
+        depths[i] = inverseDepth(texelFetch(sunDepth,p,0).r,inverseClip);
+    }
+    for (int i=0;i<5;++i) for (int j=i+1;j<9;++j)
+        if (depths[j]<depths[i]) {
+            float swapDepth = depths[i];
+            depths[i] = depths[j];
+            depths[j] = swapDepth;
+        }
+    float target = depths[4];
+    if (target < 0.018) target = 0.0;
+    vec4 previous = texelFetch(historyMap,ivec2(1,0),0);
+    float q = unpackFocus(previous.rg)*focusMax/65535.0;
+    float velocity = (unpackFocus(previous.ba)-32768.0)*focusSpeedMax/32767.0;
+    // Analytic underdamped spring. Settling rate is independent of frame rate.
+    float damping = mix(0.88,0.39,focusMotor.w);
+    float decay = 4.0/focusMotor.z;
+    float omega = decay/damping;
+    float ring = omega*sqrt(1.0-damping*damping);
+    float angle = ring*focusMotor.x;
+    float c = cos(angle), si = sin(angle);
+    float delta = q-target;
+    if (abs(delta)<0.009 && velocity == 0.0) return previous;
+    float b = (velocity+decay*delta)/ring;
+    float envelope = exp(-decay*focusMotor.x);
+    q = target+envelope*(delta*c+b*si);
+    velocity = envelope*(ring*(-delta*si+b*c)-decay*(delta*c+b*si));
+    if ((q <= 0.0 && velocity < 0.0) || (q >= focusMax && velocity > 0.0)) velocity = 0.0;
+    if (abs(target-q)<0.006 && abs(velocity)<0.035) {
+        q = target;
+        velocity = 0.0;
+    }
+    return vec4(packWord(floor(clamp(q,0.0,focusMax)*65535.0/focusMax+0.5)),
+                packWord(floor(clamp(velocity,-focusSpeedMax,focusSpeedMax)*32767.0/focusSpeedMax+32768.5)));
+}
 void main() {
+    if (gl_FragCoord.x >= 1.0) {
+        pixel = stepFocus();
+        return;
+    }
+    if (meterEnabled == 0) {
+        pixel = vec4(128.0/255.0,0.0,0.0,0.0);
+        return;
+    }
     ivec2 size = textureSize(texture0,0);
     float total = 0.0;
     float weights = 0.0;
@@ -168,6 +250,15 @@ uniform float lutStrength;
 uniform sampler2D shaftMap;
 uniform vec4 projectedSun;
 uniform vec3 scatteringTint;
+uniform highp sampler2D opticalDepth;
+uniform vec4 imperfections; // smear strength, width, reach, dirt strength
+uniform float opticalSunFade;
+uniform vec2 inverseClip;
+#ifdef CAMERA_SHUTTER
+uniform vec3 previousAxes[3]; // previous basis vectors in current camera coordinates
+uniform vec4 shutter; // tan half-FOV X/Y, exposure/frame scale, maximum total span
+#endif
+uniform vec4 focusOptics; // mode, defocus, radius, manual inverse distance
 
 vec3 decode(vec3 value) {
     value = max(vec3(0.0), value);
@@ -188,6 +279,76 @@ float noise(uvec2 p, uint seed) {
     h = (h ^ (h >> 16u))*2246822519u;
     h = (h ^ (h >> 13u))*3266489917u;
     return float((h ^ (h >> 16u)) & 65535u)/65535.0;
+}
+
+#ifdef CAMERA_SHUTTER
+vec3 shutterBlur(vec3 center,vec2 uv) {
+    vec3 ray = vec3((uv*2.0-1.0)*shutter.xy,1.0);
+    vec3 previous = vec3(dot(previousAxes[0],ray),dot(previousAxes[1],ray),
+                         dot(previousAxes[2],ray));
+    if (previous.z <= 0.001) return center;
+    vec2 displacement = (0.5+0.5*previous.xy/previous.z/shutter.xy-uv)/texel;
+    vec2 span = displacement * shutter.z;
+    float width = length(span);
+    if (width < 0.5) return center;
+    span *= min(1.0,shutter.w/width)*texel;
+    vec3 sum = center;
+    for (int i=1;i<=2;++i) {
+        vec2 stepUV = span*(0.25*float(i));
+        sum += decode(texture(texture0,clamp(uv-stepUV,0.5*texel,1.0-0.5*texel)).rgb);
+        sum += decode(texture(texture0,clamp(uv+stepUV,0.5*texel,1.0-0.5*texel)).rgb);
+    }
+    return mix(center,sum*0.2,smoothstep(0.5,1.25,width));
+}
+
+#endif
+float focusDepth(vec2 uv) {
+    ivec2 size = textureSize(opticalDepth,0);
+    ivec2 p = clamp(ivec2(uv*vec2(size)),ivec2(0),size-1);
+    return inverseDepth(texelFetch(opticalDepth,p,0).r,inverseClip);
+}
+vec3 defocus(vec3 center,vec2 uv,float qPixel,float radius) {
+    const vec2 taps[4] = vec2[4](vec2(0.707,0.707),vec2(-0.707,0.707),
+                                vec2(0.707,-0.707),vec2(-0.707,-0.707));
+    vec3 sum = center;
+    float weightSum = 1.0;
+    for (int i=0;i<4;++i) {
+        vec2 tap = clamp(uv+taps[i]*radius*texel,0.5*texel,1.0-0.5*texel);
+        float weight = 0.8*(1.0-smoothstep(0.035,0.15,abs(focusDepth(tap)-qPixel)));
+        if (weight > 0.0) {
+            sum += decode(texture(texture0,tap).rgb)*weight;
+            weightSum += weight;
+        }
+    }
+    return sum/weightSum;
+}
+
+float clearSunCoverage(vec2 sunUV) {
+    ivec2 size = textureSize(opticalDepth,0);
+    ivec2 center = ivec2(sunUV*vec2(size));
+    const ivec2 offsets[5] = ivec2[5](ivec2(0),ivec2(2,0),ivec2(-2,0),ivec2(0,2),ivec2(0,-2));
+    float coverage = 0.0;
+    for (int i=0;i<5;++i) {
+        ivec2 p = center+offsets[i];
+        if (all(greaterThanEqual(p,ivec2(0))) && all(lessThan(p,size)))
+            coverage += step(1.0,texelFetch(opticalDepth,p,0).r)*0.2;
+    }
+    return coverage;
+}
+
+float smudge(vec2 p, vec2 center, vec2 radius, float skew) {
+    vec2 q = (p-center)/radius;
+    q.x += skew*q.y;
+    return 1.0-smoothstep(0.04,1.0,dot(q,q));
+}
+
+float contamination(vec2 p) {
+    return min(1.0,0.85*smudge(p,vec2(-0.29,-0.08),vec2(0.10,0.066),0.44)
+                  +0.31*smudge(p,vec2(-0.24,-0.05),vec2(0.091,0.043),0.61)
+                  +0.57*smudge(p,vec2(0.37,0.18),vec2(0.079,0.11),-0.66)
+                  +0.61*smudge(p,vec2(0.21,-0.24),vec2(0.137,0.061),-0.39)
+                  +0.29*smudge(p,vec2(-0.47,0.23),vec2(0.044,0.038),0.48)
+                  +0.24*smudge(p,vec2(0.11,0.26),vec2(0.027,0.034),-0.31));
 }
 
 void main() {
@@ -212,6 +373,18 @@ void main() {
                              +decode(texture(texture0,uv-d).rgb));
         color = max(vec3(0.0),mix(color,surround,optics[0].x)+(color-surround)*optics[0].z);
     }
+    if (focusOptics.x > 0.0) {
+        float focus = focusOptics.w;
+        if (focusOptics.x > 1.0)
+            focus = unpackFocus(texelFetch(adaptationMap,ivec2(1,0),0).rg)*focusMax/65535.0;
+        float qPixel = focusDepth(uv);
+        float radius = min(focusOptics.z,focusOptics.y*7.0*abs(qPixel-focus));
+        if (radius >= 0.5)
+            color = defocus(color,uv,qPixel,radius);
+    }
+#ifdef CAMERA_SHUTTER
+    color = shutterBlur(color,uv);
+#endif
     if (optics[0].w > 0.0 || optics[1].z > 0.0) {
         float centerLight = luma(decode(sampleColor));
         float spill = 0.0;
@@ -239,6 +412,27 @@ void main() {
         vec2 offset = (uv-projectedSun.xy)*vec2(1.78,1.0);
         color += vec3(1.0,0.96,0.85)*projectedSun.w*exp(-12.0*dot(offset,offset));
     }
+    float smear = 0.0;
+    if (opticalSunFade > 0.0) {
+        vec2 offset = uv-projectedSun.xy;
+        if (imperfections.x > 0.0) {
+            float column = 1.0-smoothstep(imperfections.y*0.35,imperfections.y,abs(offset.x)/texel.x);
+            float reach = 1.0-smoothstep(imperfections.z*0.2,imperfections.z,abs(offset.y));
+            smear = imperfections.x*column*reach;
+        }
+        float dirt = 0.0;
+        if (imperfections.w > 0.0) {
+            vec2 aspect = vec2(texel.y/texel.x,1.0);
+            vec2 delta = offset*aspect;
+            float incident = 1.0-smoothstep(0.025,1.12,dot(delta,delta));
+            dirt = imperfections.w*incident*contamination((uv-0.5)*aspect);
+        }
+        if (smear > 0.0 || dirt > 0.0) {
+            float visibility = opticalSunFade*clearSunCoverage(projectedSun.xy);
+            color += vec3(1.0,0.96,0.89)*(dirt*visibility);
+            smear *= visibility;
+        }
+    }
     if (adaptation.x > 0.0) {
         vec4 bytes = floor(texelFetch(adaptationMap,ivec2(0),0)*255.0+0.5);
         float correction = (dot(bytes.rg,vec2(256,1))-32768.0)*2.0/32767.0;
@@ -248,6 +442,7 @@ void main() {
     } else {
         color *= exp2(exposure);
     }
+    if (smear > 0.0) color += vec3(0.96,0.97,1.0)*smear;
     float luminance = luma(color);
     if (mode >= 2) {
         vec3 ungraded = color;
@@ -342,18 +537,19 @@ CameraPipeline::~CameraPipeline() {
     if (lut.id) UnloadTexture(lut);
     if (shafts.id) UnloadRenderTexture(shafts);
     if (scatter.id && scatter.id != rlGetShaderIdDefault()) UnloadShader(scatter);
-    if (composite.id && composite.id != rlGetShaderIdDefault()) UnloadShader(composite);
+    if (baseComposite.id && baseComposite.id != rlGetShaderIdDefault()) UnloadShader(baseComposite);
+    if (motionComposite.id && motionComposite.id != rlGetShaderIdDefault()) UnloadShader(motionComposite);
 }
 
-void CameraPipeline::UpdateAdaptation(const EnvironmentLook& look, Vector3 sun, float dt) {
+void CameraPipeline::UpdateAdaptation(const EnvironmentLook& look, Vector3 sun, float dt, bool exposurePass, bool focusPass) {
     if (!meterAttempted) {
         meterAttempted = true;
-        meter = LoadShaderFromMemory(nullptr,(std::string(version)+meterFragment).c_str());
+        meter = LoadShaderFromMemory(nullptr,(std::string(version)+focusCommon+meterFragment).c_str());
         if (meter.id && meter.id != rlGetShaderIdDefault()) {
-            constexpr const char* names[]{"historyMap","sunDepth","limits","timeConstants","sun","clockState"};
-            for (int i=0;i<6;++i) meterUniforms[i] = GetShaderLocation(meter,names[i]);
+            constexpr const char* names[]{"historyMap","sunDepth","limits","timeConstants","sun","clockState","inverseClip","focusMotor","meterEnabled"};
+            for (int i=0;i<9;++i) meterUniforms[i] = GetShaderLocation(meter,names[i]);
             for (auto& target : history) {
-                target = LoadCameraTarget(1,1,false);
+                target = LoadCameraTarget(2,1,false);
                 if (!target.id) break;
                 SetTextureFilter(target.texture,TEXTURE_FILTER_POINT);
                 BeginTextureMode(target);
@@ -380,29 +576,160 @@ void CameraPipeline::UpdateAdaptation(const EnvironmentLook& look, Vector3 sun, 
     SetShaderValue(meter,meterUniforms[3],&times,SHADER_UNIFORM_VEC4);
     SetShaderValue(meter,meterUniforms[4],&visibility,SHADER_UNIFORM_VEC4);
     SetShaderValue(meter,meterUniforms[5],&clock,SHADER_UNIFORM_VEC2);
+    const Vector4 motor{validTime && focusValid ? std::min(dt,0.1f) : 0.0f,
+                        validTime && focusValid ? 1.0f : 0.0f,
+                        focusPass ? look.cameraFocusSettle : 0.0f,look.cameraFocusHunt};
+    const int enabled = exposurePass;
+    SetShaderValue(meter,meterUniforms[6],&clipInverse,SHADER_UNIFORM_VEC2);
+    SetShaderValue(meter,meterUniforms[7],&motor,SHADER_UNIFORM_VEC4);
+    SetShaderValue(meter,meterUniforms[8],&enabled,SHADER_UNIFORM_INT);
     BeginTextureMode(history[1-historyIndex]);
     BeginShaderMode(meter);
     SetShaderValueTexture(meter,meterUniforms[0],history[historyIndex].texture);
     SetShaderValueTexture(meter,meterUniforms[1],effectiveDepth ? scene.depth : scene.texture);
     rlDisableColorBlend();
-    DrawTexturePro(scene.texture,{0,0,1,1},{0,0,1,1},{},0,WHITE);
+    DrawTexturePro(scene.texture,{0,0,1,1},{0,0,2,1},{},0,WHITE);
     EndShaderMode(); // Flush the pixel before restoring alpha blending.
     rlEnableColorBlend();
     EndTextureMode();
     historyIndex = 1-historyIndex;
-    meterActive = meterValid = true;
+    meterActive = meterValid = exposurePass;
+    focusActive = focusValid = focusPass;
 }
 
 #if defined(CGAME_DEV_UI)
-Vector2 CameraPipeline::ReadAdaptation() const {
-    if (!meterActive) return {};
+Vector4 CameraPipeline::ReadCameraHistory() const {
+    if (!meterActive && !focusActive) return {};
     rlDrawRenderBatchActive();
     const Image image = LoadImageFromTexture(history[historyIndex].texture);
     if (!IsImageValid(image)) return {};
-    const Color p = GetImageColor(image,0,0);
+    const Color exposure = GetImageColor(image,0,0);
+    const Color focus = GetImageColor(image,1,0);
     UnloadImage(image);
-    return {(p.r*256+p.g-32768)*2.0f/32767,(p.b*256+p.a)/65535.0f};
+    return {meterActive ? (exposure.r*256+exposure.g-32768)*2.0f/32767 : 0,
+            meterActive ? (exposure.b*256+exposure.a)/65535.0f : 0,
+            focusActive ? (focus.r*256+focus.g)*(1.0f/0.6f)/65535 : 0,
+            focusActive ? (focus.b*256+focus.a-32768)*32.0f/32767 : 0};
 }
+
+Vector2 CameraPipeline::ReadAdaptation() const {
+    const Vector4 state = ReadCameraHistory();
+    return {state.x,state.y};
+}
+
+Vector2 CameraPipeline::ReadFocus() const {
+    const Vector4 state = ReadCameraHistory();
+    return {state.z,state.w};
+}
+
+bool CameraPipeline::CheckShutter() {
+    const Camera3D current{{0,0,0},{0,0,-1},{0,1,0},45,CAMERA_PERSPECTIVE};
+    const Basis basis = CameraBasis(current);
+    const float tanY = std::tan(current.fovy*0.5f*DEG2RAD);
+    const float tanX = tanY*16.0f/9.0f;
+    const auto delta = [&](Camera3D old,Vector2 uv) {
+        const Basis previous = CameraBasis(old);
+        const Vector3 ray{(2*uv.x-1)*tanX,(2*uv.y-1)*tanY,1};
+        const float z = Vector3DotProduct(InBasis(previous.forward,basis),ray);
+        if (z <= 0.001f) return Vector2{};
+        return Vector2{(0.5f+0.5f*Vector3DotProduct(InBasis(previous.right,basis),ray)/(tanX*z)-uv.x)*480,
+                       (0.5f+0.5f*Vector3DotProduct(InBasis(previous.up,basis),ray)/(tanY*z)-uv.y)*270};
+    };
+    Camera3D translated = current;
+    translated.position = {4,3,1};
+    translated.target = {4,3,0};
+    bool ok = Vector2Length(delta(translated,{0.75f,0.75f})) < 0.001f;
+    Camera3D rolled = current;
+    rolled.up = Vector3RotateByAxisAngle(current.up,basis.forward,10*DEG2RAD);
+    ok = ok && Vector2Length(delta(rolled,{0.5f,0.5f}))<0.001f &&
+         delta(rolled,{0.75f,0.5f}).y>10 && delta(rolled,{0.25f,0.5f}).y<-10;
+    Camera3D reflected = rolled;
+    reflected.position.y = -reflected.position.y;
+    reflected.target.y = -reflected.target.y;
+    reflected.up.x = -reflected.up.x;
+    reflected.up.z = -reflected.up.z;
+    const Basis originalBasis = CameraBasis(rolled);
+    const Basis mirrorBasis = CameraBasis(reflected);
+    const auto reflect = [](Vector3 v) { return Vector3{v.x,-v.y,v.z}; };
+    ok = ok && SameDirection(mirrorBasis.forward,reflect(originalBasis.forward)) &&
+         SameDirection(mirrorBasis.right,reflect(originalBasis.right)) &&
+         SameDirection(mirrorBasis.up,Vector3Negate(reflect(originalBasis.up)));
+    Camera3D pitched = current;
+    pitched.target = Vector3RotateByAxisAngle(current.target,basis.right,5*DEG2RAD);
+    ok = ok && delta(pitched,{0.5f,0.5f}).y < 0;
+    Camera3D backwards = current;
+    backwards.target.z = 1;
+    ok = ok && Vector2Length(delta(backwards,{0.9f,0.9f})) == 0;
+    for (float dt : {0.05f,1.0f/30,1.0f/60,0.023f,0.042f}) {
+        Camera3D yawed = current;
+        yawed.target = Vector3RotateByAxisAngle(current.target,basis.up,90*DEG2RAD*dt);
+        const float span = delta(yawed,{0.5f,0.5f}).x*0.0167f/dt;
+        const float offCenter = delta(yawed,{0.82f,0.65f}).x*0.0167f/dt;
+        std::printf("MOTION dt=%.5f center=%.4f off-center=%.4f 33.4ms=%.4f cap4=%.4f\n",
+                    dt,span,offCenter,2*span,std::min(span,4.0f));
+        ok = ok && span>8.4f && span<8.7f && offCenter>span;
+    }
+    return ok;
+}
+
+bool CameraPipeline::CheckFocusMotor() {
+    CameraPipeline pipeline;
+    pipeline.scene = LoadCameraTarget(80,45,false,true);
+    if (!pipeline.scene.id) return false;
+    pipeline.effectiveDepth = true;
+    pipeline.clipInverse = {float(1.0/rlGetCullDistanceNear()),float(1.0/rlGetCullDistanceFar())};
+    EnvironmentLook look;
+    look.cameraFocusSettle = 0.9f;
+    look.cameraFocusHunt = 0.65f;
+    const Camera3D camera{{0,0,0},{0,0,-1},{0,1,0},60,CAMERA_PERSPECTIVE};
+    const auto fill = [&](float distance,bool distractor) {
+        BeginTextureMode(pipeline.scene);
+        ClearBackground(BLACK);
+        BeginMode3D(camera);
+        if (distance>0) DrawCube({0,0,-distance-0.05f},distance,distance,0.1f,WHITE);
+        if (distractor) DrawCube({0,0,-0.75f},0.045f,0.045f,0.015f,RED);
+        EndMode3D();
+        EndTextureMode();
+    };
+    bool ok = true;
+    for (int rate : {20,30,60,0}) {
+        pipeline.ResetAdaptation();
+        fill(0,false);
+        pipeline.UpdateAdaptation(look,{},0,false,true);
+        ok = ok && pipeline.ReadFocus().x == 0;
+        float sequence[3]{};
+        for (int stage=0;stage<3;++stage) {
+            const float distance = stage==1 ? 40.0f : 2.0f;
+            const float expected = 1.0f/distance;
+            fill(distance,stage==1);
+            float elapsed = 0, peak = 0;
+            for (int i=0;elapsed<2.0f;++i) {
+                const float step = rate ? 1.0f/rate : (i%2 ? 0.047f : 0.019f);
+                elapsed += step;
+                pipeline.UpdateAdaptation(look,{},step,false,true);
+                if (i%3==0) peak = std::max(peak,pipeline.ReadFocus().x);
+            }
+            const Vector2 state = pipeline.ReadFocus();
+            sequence[stage] = state.x;
+            ok = ok && std::abs(state.x-expected)<0.007f && std::abs(state.y)<0.015f;
+            if (stage==0) ok = ok && peak>0.53f && peak<0.68f;
+            std::printf("FOCUS rate=%d stage=%d peak=%.5f settled=%.5f velocity=%.5f\n",
+                        rate,stage,peak,state.x,state.y);
+        }
+        pipeline.UpdateAdaptation(look,{},0.4f,false,true);
+        ok = ok && pipeline.ReadFocus().x == 0 && sequence[0] == sequence[2];
+    }
+    fill(0.4f,false);
+    for (int i=0;i<90;++i) pipeline.UpdateAdaptation(look,{},1.0f/30,false,true);
+    const Vector2 clamped = pipeline.ReadFocus();
+    ok = ok && std::abs(clamped.x-1.0f/0.6f)<0.0001f && clamped.y==0;
+    fill(0,false);
+    for (int i=0;i<90;++i) pipeline.UpdateAdaptation(look,{},1.0f/30,false,true);
+    const Vector2 sky = pipeline.ReadFocus();
+    std::printf("FOCUS clamp=%.5f sky=%.5f velocity=%.5f\n",clamped.x,sky.x,sky.y);
+    return ok && sky.x==0 && sky.y==0;
+}
+
 bool CameraPipeline::CheckAdaptationMeter() {
     CameraPipeline pipeline;
     pipeline.scene = LoadCameraTarget(32,18,false);
@@ -462,18 +789,31 @@ bool CameraPipeline::CheckAdaptationMeter() {
 
 #endif
 
+Shader CameraPipeline::LoadComposite(int* locations,bool shutter) {
+    const auto source = std::string(version)+(shutter ? "#define CAMERA_SHUTTER\n" : "")+focusCommon+fragment;
+    const Shader shader = LoadShaderFromMemory(nullptr,source.c_str());
+    constexpr const char* names[]{"mode","outputP3","texel","exposure","phase","grade","optics","grain","colorLut","lutSize","lutStrength","shaftMap","projectedSun","scatteringTint","adaptationMap","adaptation","opticalDepth","imperfections","opticalSunFade","inverseClip","focusOptics","previousAxes","shutter"};
+    for (int i=0;i<(shutter ? 23 : 21);++i) locations[i] = GetShaderLocation(shader,names[i]);
+    return shader;
+}
+
 void CameraPipeline::DrawWorld(Landscape& landscape, Camera3D camera,
-                               const CameraSettings& settings, const EnvironmentLook& look, bool displayP3, int frame, float dt, bool suppressAdaptation) {
+                               const CameraSettings& settings, const EnvironmentLook& look, bool displayP3, int frame, float dt, bool suppressAdaptation, bool allowShutter, float shutterDt) {
+    shutterScale = 0;
+    shutterPreviousInterval = 0;
+    shutterPreviousForward = shutterPreviousUp = {};
     meterActive = false;
+    opticalSunFade = 0;
+    focusActive = focusBlur = false;
     active = settings.mode != CameraLookMode::Raw;
     if (active && !shaderAttempted) {
         shaderAttempted = true;
-        composite = LoadShaderFromMemory(nullptr,(std::string(version)+fragment).c_str());
-        constexpr const char* names[]{"mode","outputP3","texel","exposure","phase","grade","optics","grain","colorLut","lutSize","lutStrength","shaftMap","projectedSun","scatteringTint","adaptationMap","adaptation"};
-        for (int i=0;i<16;++i) uniforms[i] = GetShaderLocation(composite,names[i]);
-        if (composite.id == rlGetShaderIdDefault())
+        baseComposite = LoadComposite(baseUniforms,false);
+        if (baseComposite.id == rlGetShaderIdDefault())
             TraceLog(LOG_WARNING,"CAMERA: shader unavailable, using direct legacy output");
     }
+    composite = baseComposite;
+    uniforms = baseUniforms;
     active = active && composite.id && composite.id != rlGetShaderIdDefault();
     const bool effects = settings.mode != CameraLookMode::Identity;
     const bool temporal = effects && !suppressAdaptation && (look.aeStrength > 0 || look.sunRecovery > 0);
@@ -490,10 +830,13 @@ void CameraPipeline::DrawWorld(Landscape& landscape, Camera3D camera,
         }
     }
     const bool drawShafts = wantShafts && shafts.id;
-    const bool needDepth = drawShafts || (effects && look.sunRecovery > 0);
+    const bool wantImperfections = active && effects && (look.cameraSmearStrength > 0 || look.cameraLensDirt > 0);
+    const bool wantFocus = active && effects && look.cameraFocusMode > 0 && look.cameraDefocus > 0;
+    const bool needDepth = drawShafts || (effects && look.sunRecovery > 0) || wantImperfections || wantFocus;
     if (active && (settings.width != requestedWidth || settings.halfFloat != requestedHalfFloat ||
                    needDepth != requestedDepth)) {
-        meterValid = false;
+        ResetAdaptation();
+        ResetShutter();
         requestedWidth = settings.width;
         requestedHalfFloat = settings.halfFloat;
         requestedDepth = needDepth;
@@ -537,6 +880,50 @@ void CameraPipeline::DrawWorld(Landscape& landscape, Camera3D camera,
                  scene.texture.width,scene.texture.height);
     }
     active = active && scene.id;
+    const bool useFocus = wantFocus && active && effectiveDepth && !suppressAdaptation;
+    const bool autoFocus = useFocus && look.cameraFocusMode == 2;
+    if (!autoFocus) ResetFocus();
+    const bool useImperfections = wantImperfections && active && effectiveDepth && !suppressAdaptation;
+    opticalStatus = !wantImperfections ? "off" : suppressAdaptation ? "suppressed" :
+                    useImperfections ? "depth available" : "depth unavailable";
+    const bool shutterEligible = active && effects && allowShutter && look.cameraMotionBlur > 0;
+    if (!shutterEligible) ResetShutter();
+    if (shutterEligible) {
+        if (previousValid && shutterDt > 0 && shutterDt <= 0.1f &&
+            camera.fovy == previousCamera.fovy && camera.projection == previousCamera.projection) {
+            const Basis current = CameraBasis(camera);
+            const Basis previous = CameraBasis(previousCamera);
+            if ((!SameDirection(current.forward,previous.forward) || !SameDirection(current.up,previous.up)) &&
+                Vector3DotProduct(current.forward,previous.forward) > 0.707107f &&
+                Vector3DotProduct(current.up,previous.up) > 0.707107f) {
+                const Vector3 axes[]{InBasis(previous.right,current),InBasis(previous.up,current),
+                                     InBasis(previous.forward,current)};
+                if (!motionShaderAttempted) {
+                    motionShaderAttempted = true;
+                    motionComposite = LoadComposite(motionUniforms,true);
+                    if (motionComposite.id == rlGetShaderIdDefault())
+                        TraceLog(LOG_WARNING,"CAMERA: shutter shader unavailable");
+                }
+                if (motionComposite.id && motionComposite.id != rlGetShaderIdDefault()) {
+                    composite = motionComposite;
+                    uniforms = motionUniforms;
+                    SetShaderValueV(composite,uniforms[21],axes,SHADER_UNIFORM_VEC3,3);
+                    shutterScale = 0.001f*look.cameraShutterMs*look.cameraMotionBlur/shutterDt;
+                    shutterPreviousForward = previous.forward;
+                    shutterPreviousUp = previous.up;
+                    shutterPreviousInterval = shutterDt;
+                }
+            }
+        }
+        previousCamera = camera;
+        previousValid = true;
+    }
+    if (shutterScale > 0) {
+        const float tanY = std::tan(0.5f*camera.fovy*DEG2RAD);
+        const Vector4 shutter{tanY*scene.texture.width/scene.texture.height,tanY,
+                              shutterScale,look.cameraMotionSpan};
+        SetShaderValue(composite,uniforms[22],&shutter,SHADER_UNIFORM_VEC4);
+    }
     if (!landscape.SetReflectionHeadroom(active && effectiveHalfFloat)) {
         TraceLog(LOG_WARNING,"CAMERA: reflection allocation failed");
     }
@@ -600,6 +987,8 @@ void CameraPipeline::DrawWorld(Landscape& landscape, Camera3D camera,
                 if (std::isfinite(x) && std::isfinite(y)) {
                     const float radius = std::hypot((x-0.5f)*w/h,y-0.5f);
                     meterSun = {x,y,std::clamp(1.0f-radius/0.5f,0.0f,1.0f)};
+                    if (useImperfections)
+                        opticalSunFade = std::clamp((0.5f-edge)/0.045f,0.0f,1.0f);
                 }
                 projectedSun = {x,y,drawShafts && effectiveDepth ? fade*look.cameraShafts : 0,fade*look.cameraVeilingGlare};
             }
@@ -615,12 +1004,25 @@ void CameraPipeline::DrawWorld(Landscape& landscape, Camera3D camera,
             EndTextureMode();
             shaftsVisible = true;
         }
-        if (temporal) UpdateAdaptation(look,meterSun,dt);
+        if (useFocus)
+            clipInverse = {float(1.0/rlGetCullDistanceNear()),float(1.0/rlGetCullDistanceFar())};
+        if (temporal || autoFocus) UpdateAdaptation(look,meterSun,dt,temporal,autoFocus);
+        focusBlur = useFocus && (!autoFocus || focusActive);
+        const Vector4 focusParameters{focusBlur ? float(look.cameraFocusMode) : 0.0f,
+                                      look.cameraDefocus,look.cameraFocusRadius,look.cameraFocusInverse};
+        SetShaderValue(composite,uniforms[19],&clipInverse,SHADER_UNIFORM_VEC2);
+        SetShaderValue(composite,uniforms[20],&focusParameters,SHADER_UNIFORM_VEC4);
         const Vector2 temporalValues{meterActive ? 1.0f : 0.0f,look.sunRecovery};
         SetShaderValue(composite,uniforms[15],&temporalValues,SHADER_UNIFORM_VEC2);
         SetShaderValue(composite,uniforms[12],&projectedSun,SHADER_UNIFORM_VEC4);
         SetShaderValue(composite,uniforms[13],&look.cameraShaftTint,SHADER_UNIFORM_VEC3);
+        const Vector4 imperfections{look.cameraSmearStrength,look.cameraSmearWidth,look.cameraSmearLength,look.cameraLensDirt};
+        SetShaderValue(composite,uniforms[17],&imperfections,SHADER_UNIFORM_VEC4);
+        SetShaderValue(composite,uniforms[18],&opticalSunFade,SHADER_UNIFORM_FLOAT);
     }
+    focusStatus = !wantFocus ? "off" : suppressAdaptation ? "suppressed" :
+                  !effectiveDepth || !active ? "depth unavailable" :
+                  !focusBlur ? "motor unavailable" : autoFocus ? "auto" : "manual";
     BeginDrawing();
     ClearBackground({176,212,235,255});
     if (!active) landscape.Draw(camera);
@@ -631,7 +1033,8 @@ void CameraPipeline::Present() const {
     BeginShaderMode(composite);
     if (lut.id) SetShaderValueTexture(composite,uniforms[8],lut);
     if (shaftsVisible) SetShaderValueTexture(composite,uniforms[11],shafts.texture);
-    if (meterActive) SetShaderValueTexture(composite,uniforms[14],history[historyIndex].texture);
+    if (meterActive || focusActive) SetShaderValueTexture(composite,uniforms[14],history[historyIndex].texture);
+    if (opticalSunFade > 0 || focusBlur) SetShaderValueTexture(composite,uniforms[16],scene.depth);
     DrawTexturePro(scene.texture,
                    {0,0,float(scene.texture.width),-float(scene.texture.height)},
                    {0,0,float(GetScreenWidth()),float(GetScreenHeight())},{},0,WHITE);

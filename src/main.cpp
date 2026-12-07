@@ -52,7 +52,7 @@ struct Player {
     float pitch = 0.0f;
 };
 
-enum class View { Spawn, Shore, Overview, Trees, Hillside, Rear, Valley, Bank, FarBank, Floor, Sun };
+enum class View { Spawn, Shore, Overview, Trees, Hillside, Rear, Valley, Bank, FarBank, Floor, Sun, Solar, Focus };
 
 struct Options {
     CameraSettings camera;
@@ -67,12 +67,21 @@ struct Options {
     const char* preset = nullptr;
     bool checkInspector = false;
     bool checkAdaptation = false;
+    bool checkFocus = false;
+    bool checkMotion = false;
+    int motionReplay = 0; // yaw, pitch, roll, still
     bool reference = false;
     bool animateMassif = false;
     int inspectorView = -1;
 #endif
     View view = View::Spawn;
     const char* screenshotPath = nullptr; // taken on the last frame of a --frames run
+};
+
+struct HandheldPose {
+    Vector3 previousFeet{};
+    float time = 0, walking = 0;
+    bool valid = false;
 };
 
 struct App {
@@ -95,6 +104,7 @@ struct App {
     bool initialMotionConsumed = false;
     bool showOverlay = false;
     bool captured = false;
+    HandheldPose handheld;
 #if defined(__EMSCRIPTEN__)
     bool adaptationSuspended = false;
     double lastInputTime = 0.0;
@@ -135,10 +145,10 @@ Options ParseOptions(int argc, char** argv) {
     const auto usage = [] {
         std::fputs("Camera: --look raw|identity|daylight|digital|film|hybrid, --scene-width 960|800|640|480, "
                    "--headroom, --point, --exposure EV\n",stderr);
-        std::fprintf(stderr, "usage: cgame [--frames N] [--screenshot PATH.png] [--view spawn|shore|overview|trees|hillside|rear|valley|bank|farbank|floor|sun] [--check-movement] [--reduced-motion] [--uncapped (bounded)]\n");
+        std::fprintf(stderr, "usage: cgame [--frames N] [--screenshot PATH.png] [--view spawn|shore|overview|trees|hillside|rear|valley|bank|farbank|floor|sun|solar|focus] [--check-movement] [--reduced-motion] [--uncapped (bounded)]\n");
 #if defined(CGAME_DEV_UI)
-        std::fputs("Developer options: --preset FILE.env, --check-inspector, --check-adaptation, "
-                   "--inspector-view camera, --inspector-view massif|forest|sky (bounded), --capture-reference (bounded), --animate-massif\n",stderr);
+        std::fputs("Developer options: --preset FILE.env, --check-inspector, --check-adaptation, --check-focus, --check-motion, --motion-replay yaw|pitch|roll|still (bounded), "
+                   "--inspector-view camera|optics|focus|motion, --inspector-view massif|forest|sky (bounded), --capture-reference (bounded), --animate-massif\n",stderr);
 #endif
         std::exit(2);
     };
@@ -177,6 +187,17 @@ Options ParseOptions(int argc, char** argv) {
 #if defined(CGAME_DEV_UI)
         } else if (std::strcmp(argv[i], "--preset") == 0 && i+1 < argc) {
             options.preset = argv[++i];
+        } else if (std::strcmp(argv[i], "--check-motion") == 0) {
+            options.checkMotion = true;
+        } else if (std::strcmp(argv[i], "--motion-replay") == 0 && i+1 < argc) {
+            const std::string_view mode = argv[++i];
+            if (mode == "yaw") options.motionReplay = 1;
+            else if (mode == "pitch") options.motionReplay = 2;
+            else if (mode == "roll") options.motionReplay = 3;
+            else if (mode == "still") options.motionReplay = 4;
+            else usage();
+        } else if (std::strcmp(argv[i], "--check-focus") == 0) {
+            options.checkFocus = true;
         } else if (std::strcmp(argv[i], "--check-adaptation") == 0) {
             options.checkAdaptation = true;
         } else if (std::strcmp(argv[i], "--check-inspector") == 0) {
@@ -191,6 +212,9 @@ Options ParseOptions(int argc, char** argv) {
             else if (std::strcmp(category,"forest") == 0) options.inspectorView = 3;
             else if (std::strcmp(category,"sky") == 0) options.inspectorView = 6;
             else if (std::strcmp(category,"camera") == 0) options.inspectorView = 10;
+            else if (std::strcmp(category,"optics") == 0) options.inspectorView = 12;
+            else if (std::strcmp(category,"focus") == 0) options.inspectorView = 14;
+            else if (std::strcmp(category,"motion") == 0) options.inspectorView = 15;
             else usage();
 #endif
         } else if (std::strcmp(argv[i], "--view") == 0 && i + 1 < argc) {
@@ -205,14 +229,20 @@ Options ParseOptions(int argc, char** argv) {
             else if (std::strcmp(view, "farbank") == 0) options.view = View::FarBank;
             else if (std::strcmp(view, "floor") == 0) options.view = View::Floor;
             else if (std::strcmp(view, "sun") == 0) options.view = View::Sun;
+            else if (std::strcmp(view, "solar") == 0) options.view = View::Solar;
+            else if (std::strcmp(view, "focus") == 0) options.view = View::Focus;
             else if (std::strcmp(view, "spawn") != 0) usage();
         } else {
             usage();
         }
     }
-    if ((options.view != View::Spawn || options.uncapped) && options.frameLimit <= 0) usage();
+    bool boundedView = options.view != View::Spawn;
 #if defined(CGAME_DEV_UI)
-    if ((options.reference || (options.inspectorView >= 0 && options.inspectorView != 10)) &&
+    boundedView = boundedView && options.view != View::Solar && options.view != View::Focus && options.view != View::Shore;
+#endif
+    if ((boundedView || options.uncapped) && options.frameLimit <= 0) usage();
+#if defined(CGAME_DEV_UI)
+    if ((options.reference || options.motionReplay || (options.inspectorView >= 0 && options.inspectorView != 10 && options.inspectorView != 12 && options.inspectorView != 14 && options.inspectorView != 15)) &&
         options.frameLimit <= 0) usage();
 #endif
     return options;
@@ -261,6 +291,78 @@ Camera3D PlayerCamera(const Player& player,float fov = 60.0f) {
     return {eye, Vector3Add(eye, direction), {0.0f, 1.0f, 0.0f}, fov, CAMERA_PERSPECTIVE};
 }
 
+float MotionNoise(float t,unsigned seed) {
+    const auto hash = [seed](unsigned i) {
+        unsigned bits = i*747796405u + seed*2891336453u;
+        bits = (bits ^ (bits >> 16u))*2246822519u;
+        return float((bits ^ (bits >> 13u)) & 65535u)/32767.5f-1.0f;
+    };
+    const unsigned i = static_cast<unsigned>(t);
+    const float f = t-float(i);
+    return std::lerp(hash(i),hash(i+1),f*f*(3-2*f));
+}
+
+float HandheldNoise(float t,unsigned seed) {
+    return 0.50f*MotionNoise(t*0.33f,seed)+0.35f*MotionNoise(t*1.17f,seed+7)+
+           0.15f*MotionNoise(t*3.1f,seed+19);
+}
+
+Camera3D HandheldCamera(Camera3D base,const EnvironmentLook& look,HandheldPose& state,
+                        Vector3 feet,float dt,bool active) {
+    const bool enabled = look.cameraHandheld > 0 || look.cameraWalkSway > 0 || look.cameraHandheldRoll > 0;
+    if (!active || !enabled || !(dt>0 && dt<=0.1f)) {
+        state = {};
+        return base;
+    }
+    if (!state.valid) {
+        state.previousFeet = feet;
+        state.valid = true;
+        return base;
+    }
+    const float speed = std::hypot(feet.x-state.previousFeet.x,feet.z-state.previousFeet.z)/dt;
+    state.previousFeet = feet;
+    state.walking = std::lerp(state.walking,std::min(speed/1.4f,1.35f),1-std::exp(-dt/0.2f));
+    state.time += dt;
+
+    const float fade = std::min(state.time/0.25f,1.0f);
+    const float amplitude = (look.cameraHandheld+look.cameraWalkSway*state.walking)*fade*DEG2RAD;
+    const Vector3 forward = Vector3Normalize(Vector3Subtract(base.target,base.position));
+    const Vector3 right = Vector3Normalize(Vector3CrossProduct(forward,base.up));
+    const Vector3 up = Vector3CrossProduct(right,forward);
+    Vector3 aimed = Vector3RotateByAxisAngle(forward,up,amplitude*HandheldNoise(state.time,11));
+    const Vector3 pitchedRight = Vector3Normalize(Vector3CrossProduct(aimed,up));
+    aimed = Vector3RotateByAxisAngle(aimed,pitchedRight,amplitude*HandheldNoise(state.time,37));
+    const Vector3 renderUp = Vector3CrossProduct(pitchedRight,aimed);
+    base.target = Vector3Add(base.position,aimed);
+    base.up = Vector3RotateByAxisAngle(renderUp,aimed,
+                 look.cameraHandheldRoll*fade*DEG2RAD*HandheldNoise(state.time,73));
+    return base;
+}
+
+#if defined(CGAME_DEV_UI)
+bool CheckHandheld() {
+    const Camera3D base{{3,2,1},{3,2,0},{0,1,0},45,CAMERA_PERSPECTIVE};
+    EnvironmentLook look;
+    look.cameraHandheld = 0.65f;
+    look.cameraWalkSway = 0.9f;
+    look.cameraHandheldRoll = 0.5f;
+    HandheldPose a,b;
+    Camera3D slow = base,fast = base;
+    HandheldCamera(base,look,a,{},1.0f/20,true);
+    HandheldCamera(base,look,b,{},1.0f/60,true);
+    for (int i=0;i<40;++i) slow = HandheldCamera(base,look,a,{},1.0f/20,true);
+    for (int i=0;i<120;++i) fast = HandheldCamera(base,look,b,{},1.0f/60,true);
+    bool ok = Vector3Distance(slow.target,fast.target)<0.00001f &&
+              Vector3Distance(slow.up,fast.up)<0.00001f && Vector3Equals(slow.position,base.position);
+    for (int i=1;i<=30;++i) HandheldCamera(base,look,a,{i*0.046667f,0,0},1.0f/30,true);
+    ok = ok && a.walking>0.95f;
+    for (int i=0;i<45;++i) HandheldCamera(base,look,a,{1.40001f,0,0},1.0f/30,true);
+    ok = ok && a.walking<0.002f;
+    const Camera3D reset = HandheldCamera(base,look,a,{},0.25f,true);
+    return ok && !a.valid && Vector3Equals(reset.target,base.target) && Vector3Equals(reset.up,base.up);
+}
+#endif
+
 Player StartingPlayer(const Terrain& terrain, View view) {
     Player player;
     if (view == View::Spawn) {
@@ -278,6 +380,10 @@ Player StartingPlayer(const Terrain& terrain, View view) {
     } else if (view == View::Trees) {
         player.feet = {-35.0f, 0.0f, 24.0f};
         player.yaw = 6.0f * DEG2RAD;
+    } else if (view == View::Focus) {
+        player.yaw = -23.0f*DEG2RAD;
+        player.feet = {-35.0f+5.8f*std::sin(player.yaw),0,24.0f-5.8f*std::cos(player.yaw)};
+        player.yaw -= 12.0f*DEG2RAD;
     } else if (view == View::Hillside) {
         player.feet = {52,0,24};
         player.yaw = -43.0f*DEG2RAD;
@@ -390,6 +496,8 @@ bool RebuildEnvironment(App& app,const EnvironmentSettings& settings,bool preser
     const float previousHeight = app.terrain.Height(app.player.feet.x,app.player.feet.z);
     app.terrain = terrain;
     app.cameraPipeline->ResetAdaptation();
+    app.cameraPipeline->ResetShutter();
+    app.handheld = {};
     app.lookCycle = 0;
     app.landscape->ClearForestFlicker();
     app.forestFlickerStep = -1;
@@ -442,6 +550,8 @@ void CycleLook(App& app) {
     if (!app.landscape->RebuildGeometry(app.terrain,next)) return;
     app.startupSettings = next;
     app.cameraPipeline->ResetAdaptation();
+    app.cameraPipeline->ResetShutter();
+    app.handheld = {};
     app.landscape->ClearForestFlicker();
     app.forestFlickerStep = -1;
 #endif
@@ -534,6 +644,9 @@ void UpdateInspector(App& app) {
         case InspectorAction::ReplayMassif:
             StartMassifMotion(app);
             break;
+        case InspectorAction::Refocus:
+            app.cameraPipeline->ResetFocus();
+            break;
         case InspectorAction::ResetAdaptation:
             app.cameraPipeline->ResetAdaptation();
             break;
@@ -600,7 +713,40 @@ bool CheckInspector(App& app) {
     if (!LoadEnvironment("presets/test-fixture.env",roundTrip,error) ||
         SerializeEnvironment(roundTrip) != SerializeEnvironment({PhotorealV1Shape(),PhotorealV1Look()})) return false;
     if (!LoadEnvironment("presets/test-fixture.env",roundTrip,error) ||
+        SerializeEnvironment(roundTrip) != SerializeEnvironment({PhotorealV1Shape(),Photoreal2Look()})) return false;
+    if (!LoadEnvironment("presets/test-fixture.env",roundTrip,error) ||
+        SerializeEnvironment(roundTrip) != SerializeEnvironment({PhotorealV1Shape(),PhotorealV4Look()})) return false;
+    if (!LoadEnvironment("presets/test-fixture.env",roundTrip,error) ||
         SerializeEnvironment(roundTrip) != serialized) return false;
+    if (!LoadEnvironment("presets/test-fixture.env",roundTrip,error) ||
+        roundTrip.look.cameraSmearStrength != 0.28f || roundTrip.look.cameraLensDirt != 0.26f ||
+        roundTrip.look.aeStrength != defaults.look.aeStrength) return false;
+    if (roundTrip.look.cameraFocusMode || roundTrip.look.cameraDefocus) return false;
+    if (!LoadEnvironment("presets/test-fixture.env",roundTrip,error) ||
+        roundTrip.look.cameraFocusMode != 2 || roundTrip.look.cameraDefocus != 1) return false;
+    auto invalidFocus = roundTrip;
+    invalidFocus.look.cameraFocusSettle = std::numeric_limits<float>::infinity();
+    if (ValidateEnvironment(invalidFocus,error)) return false;
+    const auto autofocus = SerializeEnvironment(roundTrip);
+    if (!LoadEnvironment("presets/test-fixture.env",roundTrip,error) ||
+        roundTrip.look.cameraMotionBlur != 1 || roundTrip.look.cameraHandheldRoll != 0.5f ||
+        roundTrip.look.cameraFocusHunt != defaults.look.cameraFocusHunt) return false;
+    const auto motion = SerializeEnvironment(roundTrip);
+    auto invalidMotion = roundTrip;
+    invalidMotion.look.cameraMotionSpan = 13;
+    if (ValidateEnvironment(invalidMotion,error)) return false;
+    invalidMotion = roundTrip;
+    invalidMotion.look.cameraShutterMs = std::numeric_limits<float>::quiet_NaN();
+    if (ValidateEnvironment(invalidMotion,error)) return false;
+    if (!ParseEnvironment(motion,roundTrip,error) || SerializeEnvironment(roundTrip) != motion ||
+        ParseEnvironment(motion.substr(0,motion.find("cameraMotionSpan=")),roundTrip,error)) return false;
+    if (!ParseEnvironment(autofocus,roundTrip,error) || SerializeEnvironment(roundTrip) != autofocus ||
+        ParseEnvironment(autofocus.substr(0,autofocus.find("cameraFocusHunt=")),roundTrip,error)) return false;
+    if (!LoadEnvironment("presets/test-fixture.env",roundTrip,error)) return false;
+    const auto trial = SerializeEnvironment(roundTrip);
+    if (!ParseEnvironment(trial,roundTrip,error) || SerializeEnvironment(roundTrip) != trial ||
+        ParseEnvironment(trial.substr(0,trial.find("cameraLensDirt=")),roundTrip,error) ||
+        ParseEnvironment(trial+"cameraLensDirt=0\n",roundTrip,error)) return false;
     CycleLook(app);
     if (SerializeEnvironment(app.inspector.applied) != legacySettings) return false;
     CycleLook(app);
@@ -611,7 +757,7 @@ bool CheckInspector(App& app) {
     if (SerializeEnvironment(app.inspector.applied) != serialized) return false;
     if (!ParseEnvironment(serialized,roundTrip,error) || SerializeEnvironment(roundTrip) != serialized) return false;
     if (ParseEnvironment(serialized+"relief=1\n",roundTrip,error) ||
-        ParseEnvironment("cgame-environment 10\n",roundTrip,error) ||
+        ParseEnvironment("cgame-environment 13\n",roundTrip,error) ||
         ParseEnvironment("cgame-environment 1\nrelief=1\n",roundTrip,error)) return false;
     auto unsafeLut = defaults;
     unsafeLut.look.cameraLut = "../invalid.cube";
@@ -746,6 +892,38 @@ bool CheckInspector(App& app) {
     app.inspector.draft.look = defaults.look;
     return SerializeEnvironment(app.inspector.applied) == serialized;
 }
+bool CheckFocusScene(App& app) {
+    auto look = app.inspector.applied.look;
+    look.cameraFocusMode = 2;
+    look.cameraDefocus = 1;
+    look.cameraFocusRadius = 5;
+    look.cameraFocusSettle = 0.9f;
+    look.cameraFocusHunt = 0.65f;
+    const float fov = LensVerticalFov(look.focalLength,16.0f/9.0f);
+    Player subject = StartingPlayer(app.terrain,View::Focus);
+    const Camera3D near = PlayerCamera(subject,fov);
+    const Camera3D far = PlayerCamera(StartingPlayer(app.terrain,View::Trees),fov);
+    auto& pipeline = *app.cameraPipeline;
+    float settledNear = 0, settledFar = 0;
+    for (int tick=0;tick<135;++tick) {
+        const bool aimNear = tick>=15 && tick<75;
+        pipeline.DrawWorld(*app.landscape,aimNear ? near : far,CameraFor(look),look,false,0,1.0f/30);
+        pipeline.Present();
+        if (tick==14 || tick==15 || tick==21 || tick==29 || tick==44 || tick==74 || tick==75 || tick==84 || tick==104 || tick==134) {
+            const Vector2 state = pipeline.ReadFocus();
+            std::printf("SCENE FOCUS frame=%d inverse=%.5f velocity=%.5f\n",tick,state.x,state.y);
+            if (tick==74) settledNear = state.x;
+            if (tick==134) settledFar = state.x;
+            if (app.options.screenshotPath) {
+                const auto path = std::string(app.options.screenshotPath)+"-"+std::to_string(tick)+".png";
+                TakeScreenshot(path.c_str());
+            }
+        }
+        EndDrawing();
+    }
+    return settledNear > settledFar+0.05f;
+}
+
 bool CheckAdaptation(App& app) {
     if (!CameraPipeline::CheckAdaptationMeter()) return false;
     auto look = app.inspector.applied.look;
@@ -809,7 +987,8 @@ bool CheckAdaptation(App& app) {
     }
     const auto independent = pipeline.ReadAdaptation();
     std::printf("ADAPT shafts off ev=%.5f overload=%.5f\n",independent.x,independent.y);
-    return ok && independent.x == 0 && independent.y > 0.9f;
+    const float expectedWash = 1.0f-std::exp(-(29.0f/30)/look.sunAttackTime);
+    return ok && independent.x == 0 && std::abs(independent.y-expectedWash) < 0.02f;
 }
 
 #endif
@@ -825,6 +1004,21 @@ EM_JS(int, ConfigureBrowserGamut, (), {
 EM_JS(int, BrowserCameraLookMode, (), {
     const look = new URLSearchParams(location.search).get("look");
     return ["raw","identity","daylight","digital","film","hybrid"].indexOf(look);
+});
+
+EM_JS(int, BrowserOpticalTrial, (), {
+    const mode = new URLSearchParams(location.search).get("optics");
+    return mode === "1" ? 1 : mode === "0" ? 0 : -1;
+});
+
+EM_JS(int, BrowserMotionTrial, (), {
+    const value = new URLSearchParams(location.search).get("motion-trial");
+    return value === "1" ? 1 : value === "2" ? 2 : 0;
+});
+
+EM_JS(int, BrowserFocusTrial, (), {
+    const value = new URLSearchParams(location.search).get("focus");
+    return value === "0" ? 0 : value === "1" ? 1 : value === "2" ? 2 : value === "only" ? 3 : -1;
 });
 
 EM_JS(int, BrowserAdaptation, (), {
@@ -956,7 +1150,23 @@ void DrawFrame(App& app, float dt, double frameStart) {
     const float aspect = static_cast<float>(GetRenderWidth())/GetRenderHeight();
     const float fovy = LensVerticalFov(app.landscape->FocalLength(),aspect);
     const Player& view = app.flight ? *app.flight : app.player;
-    const Camera3D camera = PlayerCamera(view,fovy);
+    Camera3D camera = PlayerCamera(view,fovy);
+    bool replay = false;
+#if defined(CGAME_DEV_UI)
+    replay = app.options.motionReplay;
+    if (replay) {
+        Player scripted = view;
+        // Rotate at 90 degrees/sec through the midpoint of the chosen view, then stop.
+        const float t = float(std::min(app.frame,24)-12);
+        if (app.options.motionReplay == 1) scripted.yaw += t*3.0f*DEG2RAD;
+        if (app.options.motionReplay == 2) scripted.pitch += t*1.25f*DEG2RAD;
+        camera = PlayerCamera(scripted,fovy);
+        if (app.options.motionReplay == 3) {
+            const Vector3 forward = Vector3Normalize(Vector3Subtract(camera.target,camera.position));
+            camera.up = Vector3RotateByAxisAngle(camera.up,forward,(8+t)*DEG2RAD);
+        }
+    }
+#endif
     const auto& look = ActiveSettings(app).look;
     const int phase = app.options.frameLimit > 0 || look.cameraGrainFreeze ? 0 :
                       static_cast<int>(std::fmod(GetTime()*look.cameraGrainRate,2147483647.0));
@@ -974,8 +1184,14 @@ void DrawFrame(App& app, float dt, double frameStart) {
 #else
     suppressAdaptation = suppressAdaptation || (app.options.frameLimit == 0 && !IsWindowFocused());
 #endif
+    const bool motionAllowed = !suppressAdaptation && !app.flight &&
+                               cameraSettings.mode != CameraLookMode::Raw &&
+                               cameraSettings.mode != CameraLookMode::Identity &&
+                               (replay || (app.options.frameLimit == 0 && app.captured));
+    const float motionDt = replay ? 1.0f/30 : dt;
+    camera = HandheldCamera(camera,look,app.handheld,view.feet,motionDt,motionAllowed);
     app.cameraPipeline->DrawWorld(*app.landscape,camera,cameraSettings,look,app.displayP3,phase,
-                                  app.options.frameLimit > 0 ? 1.0f/30 : dt,suppressAdaptation);
+                                  app.options.frameLimit > 0 ? 1.0f/30 : dt,suppressAdaptation,motionAllowed,motionDt);
     app.cameraPipeline->Present();
     bool reference = false;
 #if defined(CGAME_DEV_UI)
@@ -988,7 +1204,8 @@ void DrawFrame(App& app, float dt, double frameStart) {
         (app.options.reference && app.frame+1 == app.options.frameLimit);
     if (reference) {
         rlDrawRenderBatchActive();
-        if (!CaptureEnvironment(ui.applied,camera,app.flight.has_value(),*app.cameraPipeline,phase,ui.status)) {
+        if (!CaptureEnvironment(ui.applied,camera,app.flight.has_value(),*app.cameraPipeline,phase,app.options.motionReplay,
+                                app.frame,app.handheld.time,ui.status)) {
             TraceLog(LOG_ERROR,"INSPECTOR: %s",ui.status.c_str());
         }
         ui.cleanFrame = false;
@@ -1059,7 +1276,13 @@ bool RunBrowserFrame(double timestampMs, void* userData) {
 
     float mouse[2]{};
     const int input = ReadBrowserInput(mouse);
-    app.captured = (input & 16) != 0;
+    const bool captured = (input & 16) != 0;
+    if (captured != app.captured) {
+        app.cameraPipeline->ResetFocus();
+        app.cameraPipeline->ResetShutter();
+        app.handheld = {};
+    }
+    app.captured = captured;
     app.options.reducedMotion = (input & 128) != 0;
     app.adaptationSuspended = (input & 512) != 0;
     if (input & 256) CycleLook(app);
@@ -1134,6 +1357,7 @@ int main(int argc, char** argv) {
     if (app.options.inspectorView >= 0) {
         app.inspector.open = true;
         app.inspector.category = app.options.inspectorView;
+        if (app.options.inspectorView == 12) app.inspector.page = 2;
     }
 #endif
     InitWindow(kWindowWidth, kWindowHeight, "cgame - Himalayan Alpine Meadow");
@@ -1152,6 +1376,49 @@ int main(int argc, char** argv) {
         settings.look.sunRecovery = 0.075f;
         settings.look.sunAttackTime = 0.18f;
         settings.look.sunReleaseTime = 0.7f;
+    }
+    const int opticalTrial = BrowserOpticalTrial();
+    if (opticalTrial >= 0) {
+        app.options.view = View::Solar;
+        if (opticalTrial == 1) {
+            settings.look.cameraSmearStrength = 0.28f;
+            settings.look.cameraSmearWidth = 3.5f;
+            settings.look.cameraSmearLength = 1.0f;
+            settings.look.cameraLensDirt = 0.26f;
+        } else {
+            settings.look.cameraSmearStrength = 0;
+            settings.look.cameraLensDirt = 0;
+        }
+    }
+    const int focusTrial = BrowserFocusTrial();
+    if (focusTrial >= 0) {
+        if (opticalTrial < 0) app.options.view = View::Focus;
+        if (focusTrial > 0) {
+            settings.look.cameraFocusMode = focusTrial == 2 ? 1 : 2;
+            settings.look.cameraFocusInverse = 0.5f;
+            settings.look.cameraDefocus = 1;
+            settings.look.cameraFocusRadius = 5;
+            settings.look.cameraFocusSettle = 0.9f;
+            settings.look.cameraFocusHunt = 0.65f;
+            if (opticalTrial == 1) settings.look.cameraLut = "alpine";
+            if (focusTrial == 3) {
+                settings.look.aeStrength = 0;
+                settings.look.sunRecovery = 0;
+                settings.look.cameraShafts = 0;
+                settings.look.cameraVeilingGlare = 0;
+            }
+        } else {
+            settings.look.cameraFocusMode = 0;
+        }
+    }
+    const int motionTrial = BrowserMotionTrial();
+    if (motionTrial) {
+        settings.look.cameraMotionBlur = 1;
+        settings.look.cameraShutterMs = 33.3f;
+        settings.look.cameraMotionSpan = 10;
+        settings.look.cameraHandheld = motionTrial == 1 ? 0.65f : 0.0f;
+        settings.look.cameraWalkSway = motionTrial == 1 ? 0.9f : 0.0f;
+        settings.look.cameraHandheldRoll = motionTrial == 1 ? 0.5f : 0.0f;
     }
     const int shaftPreview = BrowserShaftPreview();
     if (shaftPreview >= 0) {
@@ -1174,21 +1441,23 @@ int main(int argc, char** argv) {
 #if defined(CGAME_PUBLIC_BUILD)
     app.player = StartingPlayer(app.terrain,View::Spawn);
 #else
-    app.player = StartingPlayer(app.terrain,app.options.view == View::Sun ? View::Trees : app.options.view);
-    if (app.options.view == View::Sun) {
+    app.player = StartingPlayer(app.terrain,app.options.view == View::Sun ? View::Trees : app.options.view == View::Solar ? View::Shore : app.options.view);
+    if (app.options.view == View::Sun || app.options.view == View::Solar) {
         const Vector3 sun = app.landscape->DirectionToSun();
         app.player.yaw = std::atan2(sun.x,-sun.z);
-        app.player.pitch = std::asin(std::clamp(sun.y,-1.0f,1.0f))-11.0f*DEG2RAD;
+        app.player.pitch = std::asin(std::clamp(sun.y,-1.0f,1.0f))-(app.options.view == View::Sun ? 11.0f*DEG2RAD : 0.0f);
     }
 #endif
 #if defined(CGAME_DEV_UI)
-    if (app.options.checkInspector || app.options.checkAdaptation) {
+    if (app.options.checkInspector || app.options.checkAdaptation || app.options.checkFocus || app.options.checkMotion) {
         const bool adaptation = app.options.checkAdaptation;
-        const bool ok = adaptation ? CheckAdaptation(app) : CheckInspector(app);
+        const bool ok = app.options.checkMotion ? CameraPipeline::CheckShutter() && CheckHandheld() :
+                        app.options.checkFocus ? CameraPipeline::CheckFocusMotor() && CheckFocusScene(app) :
+                        adaptation ? CheckAdaptation(app) : CheckInspector(app);
         app.cameraPipeline.reset();
         app.landscape.reset();
         CloseWindow();
-        std::printf("%s check %s\n",adaptation ? "Adaptation" : "Inspector",ok ? "PASS" : "FAIL");
+        std::printf("%s check %s\n",app.options.checkMotion ? "Motion" : app.options.checkFocus ? "Focus" : adaptation ? "Adaptation" : "Inspector",ok ? "PASS" : "FAIL");
         return ok ? 0 : 1;
     }
 #endif

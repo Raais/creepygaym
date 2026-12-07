@@ -1554,6 +1554,9 @@ void Landscape::DrawScenery(Camera3D camera, bool includeGrass) const {
 void Landscape::RenderReflection(Camera3D camera) const {
     camera.position.y = -camera.position.y;
     camera.target.y = -camera.target.y;
+    // The lake samples the reflected view with Y flipped.
+    camera.up.x = -camera.up.x;
+    camera.up.z = -camera.up.z;
     BeginTextureMode(reflectionHeadroom ? extendedReflection : reflection);
     ClearBackground({176, 212, 235, 255});
     DrawSky(camera, reflectionWidth, reflectionHeight);

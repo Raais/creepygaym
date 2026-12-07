@@ -34,33 +34,52 @@ public:
     CameraPipeline& operator=(const CameraPipeline&) = delete;
 
     void DrawWorld(Landscape& landscape, Camera3D camera, const CameraSettings& settings, const EnvironmentLook& look,
-                   bool displayP3, int frame, float dt = 0, bool suppressAdaptation = false);
+                   bool displayP3, int frame, float dt = 0, bool suppressAdaptation = false,
+                   bool allowShutter = false, float shutterDt = 0);
     void Present() const;
-    void ResetAdaptation() { meterValid = false; }
+    void ResetShutter() { previousValid = false; }
+    bool ShutterActive() const { return shutterScale > 0; }
+    Vector3 ShutterPreviousForward() const { return shutterPreviousForward; }
+    Vector3 ShutterPreviousUp() const { return shutterPreviousUp; }
+    float ShutterPreviousInterval() const { return shutterPreviousInterval; }
+    void ResetAdaptation() { meterValid = false; ResetFocus(); }
+    void ResetFocus() { focusValid = false; }
 #if defined(CGAME_DEV_UI)
+    Vector4 ReadCameraHistory() const;
     Vector2 ReadAdaptation() const;
     static bool CheckAdaptationMeter();
+    static bool CheckFocusMotor();
+    static bool CheckShutter();
+    Vector2 ReadFocus() const;
 #endif
     void RequestLutReload() { reloadLut = true; }
     const char* EffectiveFormat() const;
+    const char* FocusStatus() const { return focusStatus; }
+    const char* OpticalStatus() const { return opticalStatus; }
     const std::string& EffectiveLut() const { return effectiveLut; }
     const std::string& LutHash() const { return lutHash; }
     int SceneWidth() const { return active ? scene.texture.width : 0; }
     int SceneHeight() const { return active ? scene.texture.height : 0; }
 
 private:
-    void UpdateAdaptation(const EnvironmentLook& look, Vector3 sun, float dt);
+    void UpdateAdaptation(const EnvironmentLook& look, Vector3 sun, float dt, bool exposurePass = true, bool focusPass = false);
     RenderTexture2D history[2]{};
     Shader meter{};
-    int meterUniforms[6]{};
+    int meterUniforms[9]{};
     int historyIndex = 0;
     bool meterAttempted = false;
+    bool focusValid = false, focusActive = false, focusBlur = false;
+    const char* focusStatus = "off";
+    Vector2 clipInverse{};
     bool meterValid = false, meterActive = false;
     RenderTexture2D scene{};
-    Shader composite{};
+    Shader composite{}, baseComposite{}, motionComposite{};
+    static Shader LoadComposite(int* locations,bool shutter);
     RenderTexture2D shafts{};
     Shader scatter{};
     Vector4 projectedSun{};
+    const char* opticalStatus = "off";
+    float opticalSunFade = 0;
     bool requestedDepth = false;
     bool effectiveDepth = false;
     bool shaftAttempted = false;
@@ -78,7 +97,13 @@ private:
     std::string requestedLut = "none";
     std::string effectiveLut = "none";
     std::string lutHash;
-    int uniforms[16]{};
+    int baseUniforms[21]{}, motionUniforms[23]{};
+    int* uniforms = baseUniforms;
+    bool motionShaderAttempted = false;
     bool reloadLut = false;
     int previousFilter = -1;
+    bool previousValid = false;
+    Camera3D previousCamera{};
+    float shutterScale = 0, shutterPreviousInterval = 0;
+    Vector3 shutterPreviousForward{}, shutterPreviousUp{};
 };
